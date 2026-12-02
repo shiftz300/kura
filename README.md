@@ -2,13 +2,18 @@
 
 Kura 是一个面向不同存储设备的 Rust backend。应用打开一个资源，声明访问权限、单次传输预算和可选的延迟目标。backend 与设备适配器协商出当前会话可用的能力，再用实际业务 I/O 分别调整读、写分块。现阶段聚焦已打开资源的 64 位定址读写与显式同步。
 
-## 从 CYD 取一个文件
+## 连接 CYD
 
-使用 CYD 集成节点固件 `cyd_monitor`，在 115200 波特率串口输入 `serve /music/sample.wav`，电脑加入串口给出的临时接入点，然后执行 `kura-fetch HOST:PORT ./sample.wav`。文件名和地址以实际输出为准。轻触屏幕可切换流量与节点详情。`stats` 提供与屏幕共用的统计数据。`stop` 结束发布。[节点管理 API](docs/node-api.md) · [固件安装](docs/cyd-firmware.md) · [实板对照](docs/cyd-validation.md) · [各平台包与发布](docs/release.md)
+刷入集成节点固件后，在触摸屏点 **Network**，选择 **Join Wi-Fi** 加入已有网络，或选择 **Start hotspot** 让 CYD 自建热点。节点会在屏幕显示服务地址，可点 **Show credentials** 查看本次会话的凭据。也可以经 USB 运行配网工具。发布包里的脚本在根目录，源码仓库中在 `tools/`。安装 Python 3 和 pyserial（`python3 -m pip install pyserial`），将命令里的 `PORT` 换成本机串口。Windows 可用 `py -3` 代替 `python3`。
 
-## 从桌面双向读写
+| 连接方式 | 源码仓库中的命令 | 电脑如何访问节点 |
+|---|---|---|
+| 加入已有 Wi-Fi（STA） | `python3 tools/kura_wifi.py PORT --mode sta` | 在提示处输入 2.4 GHz 网络的 SSID 和口令；电脑保持联网，按工具给出的地址连接。 |
+| CYD 自建热点（AP） | `python3 tools/kura_wifi.py PORT --mode ap` | 加入 `Kura-CYD`，用工具给出的临时 WPA2 口令和节点地址连接。 |
 
-在节点 USB 串口输入 `objects`，连接节点显示的无线接入点，将 USB 返回的会话密钥设置为环境变量 `KURA_OBJECT_KEY`。使用 `kura-object HOST:PORT put preset-a ./preset.bin` 上传，`kura-object HOST:PORT get preset-a ./copy.bin` 取回。对象写入具有版本冲突检查、显式提交和整对象校验。[事务 API](docs/object-protocol.md) · [节点操作](docs/node-api.md)
+两种模式默认启动对象读写。把 USB 返回的会话密钥通过隐藏输入设置为 `KURA_OBJECT_KEY`，再用 `kura-object HOST:PORT put preset-a ./preset.bin` 上传，或用 `kura-object HOST:PORT get preset-a ./copy.bin` 下载到新文件。会话密钥与 Wi-Fi 口令分别用于认证对象请求和连接网络。[配网与隐藏输入步骤](docs/cyd-firmware.md) · [对象协议](docs/object-protocol.md)
+
+若要只读发布卡上的普通文件，可在任一配网命令末尾加 `--file /music/sample.wav`，再用 `kura-fetch HOST:PORT ./sample.wav` 下载。更换模式或文件时加 `--stop-first`，工具会先结束当前服务；也可在串口输入 `stop`。轻触屏幕切换流量与节点详情，串口 `stats` 可读取同一份统计。[节点管理 API](docs/node-api.md) · [实板对照](docs/cyd-validation.md) · [各平台包与发布](docs/release.md)
 
 ## 代码边界
 

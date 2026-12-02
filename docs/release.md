@@ -10,7 +10,14 @@
 | `kura-macos-x64.zip` | Intel Mac，macOS 15 Intel runner |
 | `kura-cyd-esp32.zip` | CYD 节点和探针应用镜像、烧录指南与节点 API |
 
-桌面包包含 `kura-fetch`、`kura-object`、`kura-probe` 和平台对应的命令示例。使用对象接口时，在板端 USB 串口运行 `objects`，用板端输出的 WPA2 口令加入 Kura-CYD，然后按包内 README 的隐藏输入命令把 USB 显示的 32 字节会话密钥（64 个十六进制字符）填入 `KURA_OBJECT_KEY`。桌面工具可对当前会话执行 `put`、`stat` 和 `get`，串口 `stop` 结束服务。[对象协议](object-protocol.md)
+五个包的根目录都带有 USB 配网工具 `kura_wifi.py`，需要 Python 3 和 pyserial。桌面包还提供 `kura-fetch`、`kura-object` 和 `kura-probe` 三个原生程序。解压后，从以下两种网络方式中选择其一。
+
+| 方式 | 命令 | 接下来 |
+|---|---|---|
+| 加入现有 2.4 GHz 网络 | `python3 kura_wifi.py PORT --mode sta` | 根据提示输入 SSID 和 Wi-Fi 口令，电脑通过已有网络访问节点。 |
+| 由 CYD 自建热点 | `python3 kura_wifi.py PORT --mode ap` | 电脑加入 `Kura-CYD`，使用工具显示的临时 WPA2 口令。 |
+
+`PORT` 为节点的 USB 串口。Windows 上可用 `py -3`。两种方式默认启动对象读写，按包内 README 的隐藏输入步骤载入会话密钥，使用工具实际报告的节点 IP 和端口执行 `put`、`stat` 或 `get`。两种方式也都可以追加 `--file /music/sample.wav` 发布一个只读文件。切换已有服务时加 `--stop-first`，结束服务时在串口输入 `stop`。[固件与接入步骤](cyd-firmware.md) · [对象协议](object-protocol.md)
 
 外层 `SHA256SUMS` 验证发布的五个归档，每个包内也有文件级摘要。Unix 上可运行 `shasum -a 256 -c SHA256SUMS`。Windows 可使用 `Get-FileHash -Algorithm SHA256 文件名` 与摘要对照。
 

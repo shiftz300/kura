@@ -6,8 +6,8 @@
 
 int main() {
     constexpr int width = FlowPlot::width, height = FlowPlot::height;
-    constexpr uint16_t colors[] = {0xfd26, 0xbdf7, 0x6e12};
-    const FlowPlot::Point empty{255, 255, 255};
+    constexpr uint16_t colors[] = {0xfd26, 0xbdf7, 0x6e12, 0x741e};
+    const FlowPlot::Point empty{255, 255, 255, 255};
     FlowPlot plot;
     plot.clear();
     std::deque<FlowPlot::Point> history(width+1, empty);
@@ -30,7 +30,7 @@ int main() {
             std::fill(screen.begin(),screen.end(),0xabcd);
         }
         FlowPlot::Point next;
-        for (int k=0; k<3; ++k)
+        for (int k=0; k<FlowPlot::channels; ++k)
             next[k] = (frame/(k+2) + (frame/29)%7*11) % height;
         const auto last = history.back();
         for (unsigned step=0; step<shift; ++step) {
@@ -38,7 +38,7 @@ int main() {
             auto sample = empty;
             if (step+1==shift) sample=next;
             else if (bridge) {
-                for (int k=0; k<3; ++k) {
+                for (int k=0; k<FlowPlot::channels; ++k) {
                     if (last[k] != 255)
                         sample[k] = (last[k]*(shift-step-1)+next[k]*(step+1)+shift/2)/shift;
                 }
@@ -51,7 +51,7 @@ int main() {
         for (int x=0; x<width; ++x) {
             for (int y=0; y<height; ++y) {
                 uint16_t pixel = y%24 ? 0 : 0x2124;
-                for (int k=0; k<3; ++k) {
+                for (int k=0; k<FlowPlot::channels; ++k) {
                     int b = history[x+1][k], a = history[x][k];
                     if (b==255) continue;
                     if (a==255) a=b;
@@ -64,7 +64,7 @@ int main() {
     // Flat, fully populated curves should require no LCD pixel writes.
     for (int i=0;i<=width+1;++i) {
         sent = 0;
-        plot.advance({10,20,30},1,colors,push);
+        plot.advance({10,20,30,40},1,colors,push);
     }
     assert(sent==0);
 }

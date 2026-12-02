@@ -1,0 +1,16 @@
+check,bytes,duration_ms,fps,frame_gap_p99_ms,result
+touch-scan-type-and-join-sta,0,,,,ok
+sta-put-and-verified-readback,98333,3433.09,,,ok
+sta-get,98333,,,,ok
+four-traffic-counters-and-independent-cores,0,,,,ok
+sta-display-during-put-and-get,,,30.08,36,ok
+touch-confirm-stop,0,,,,ok
+sta-kud1-file,24,,,,ok
+touch-start-hotspot,0,,,,ok
+ap-read-generation-written-in-sta,98333,,,,ok
+ap-put-and-verified-readback,65577,2250.26,,,ok
+ap-get,65577,,,,ok
+mac-restored-between-ap-sessions,0,,,,ok
+ap-kud1-file,24,,,,ok
+mac-original-wifi-restored,0,,,,ok
+sta-read-generation-written-in-ap,65577,,,,ok

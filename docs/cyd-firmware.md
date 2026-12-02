@@ -14,3 +14,41 @@ esptool --chip esp32 --port PORT -b 460800 write-flash 0x10000 kura-cyd-node.bin
 ```
 
 `PORT` 为本机对应的 USB 串口。打开 115200 波特率串口等待 `Kura ready.`。日常使用和统计字段见[节点管理 API](node-api.md)，原始存储性能见[后端实测](rust-backend.md)。
+
+## 在 CYD 屏幕上联网
+
+流量页上图的网络收发共用 0–512 KiB/s 纵轴，下图的 SD 读写共用 0–2 MiB/s 纵轴。轻触右下角 **Network** 进入无线管理。
+
+| 使用场景 | 触摸操作 |
+|---|---|
+| 已有 2.4 GHz 网络 | 选择 **Join Wi-Fi**，点选网络名称，或点 **Enter SSID** 输入。用键盘输入密码，点 **Connect** 并等待连接。**Show** 可临时查看输入。 |
+| CYD 自建热点 | 选择 **Start hotspot**。启动后在 **Connection** 页点 **Show credentials** 查看本次开机的 WPA2 口令，电脑加入屏幕所示网络。 |
+
+**Connection** 显示 UDP 地址和端口；点击 **Show credentials** 可查看对象会话密钥。**Hide credentials** 隐藏密钥，**Back** 回到原来的页面。**Stop service** 需要再点 **Stop** 才会中断连接。通过屏幕启动的是对象服务，普通文件发布可通过 USB 选择。
+
+![CYD 无线管理](images/cyd-network.png)
+![CYD 触摸键盘](images/cyd-keyboard.png)
+
+## 从 USB 选择无线连接方式
+
+在电脑上安装 Python 3 与 pyserial（`python3 -m pip install pyserial`）。关闭占用板卡的串口监视器，在解压后的目录里运行下面一条命令。源码 checkout 将 `kura_wifi.py` 替换为 `tools/kura_wifi.py`。Linux、macOS 的端口示例为 `/dev/ttyUSB0`、`/dev/cu.usbserial-1340`，Windows 示例为 `COM3`，Windows 的 Python 命令也可写作 `py -3`。
+
+| 无线模式 | 命令 | 如何连接 |
+|---|---|---|
+| STA | `python3 kura_wifi.py PORT --mode sta` | 按提示输入 2.4 GHz Wi-Fi 的 SSID 和口令，板子从路由器获取地址。电脑可保持现有联网方式，网络须允许它访问板卡。 |
+| AP | `python3 kura_wifi.py PORT --mode ap` | 板子创建 `Kura-CYD` 热点。电脑使用 USB 输出的 WPA2 口令加入，同一次开机切换服务时可复用，板子重启后需读取新口令。 |
+
+默认启动 KOW1 对象服务。工具通过串口配置板子并取得会话密钥。复制本次的 64 个十六进制字符，在下载桌面包的电脑上用对应命令隐藏输入。
+
+```sh
+# Bash / zsh，执行后粘贴密钥并按回车
+read -rs KURA_OBJECT_KEY && export KURA_OBJECT_KEY
+```
+
+```powershell
+$env:KURA_OBJECT_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Session key' -AsSecureString)).Password
+```
+
+将 `HOST:PORT` 替换为工具返回的 IP 和端口，上传用 `kura-object HOST:PORT put preset-a ./preset.bin`，下载到新文件用 `kura-object HOST:PORT get preset-a ./copy.bin`。结束服务时通过 USB 串口发送 `stop`，Bash / zsh 执行 `unset KURA_OBJECT_KEY` 或 PowerShell 执行 `Remove-Item Env:KURA_OBJECT_KEY` 清除本次密钥。
+
+如果要发布已有文件，在任一配网命令后加 `--file /music/sample.wav`。已有服务运行时，追加 `--stop-first` 来结束它并切换。再用 `kura-fetch HOST:PORT ./sample.wav` 从板上下载。通过 USB 提示输入凭据，命令历史只记录上述命令。[对象接口](object-protocol.md) · [节点管理 API](node-api.md)

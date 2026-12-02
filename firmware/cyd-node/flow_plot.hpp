@@ -8,25 +8,26 @@
 // are submitted. The sink consumes a tightly packed RGB565 rectangle.
 class FlowPlot {
 public:
-    static constexpr int width = 296, height = 96;
+    static constexpr int width = 296, height = 96, group_height = height / 2;
     static constexpr uint8_t missing = 255;
-    using Point = std::array<uint8_t,3>;
-    void clear() { history.fill({missing,missing,missing}); repaint = true; }
+    static constexpr int channels = 4;
+    using Point = std::array<uint8_t,channels>;
+    void clear() { history.fill({missing,missing,missing,missing}); repaint = true; }
     void invalidate() { repaint = true; }
 
     template<class Sink>
-    void advance(Point point, unsigned steps, const uint16_t (&colors)[3], Sink sink,
+    void advance(Point point, unsigned steps, const uint16_t (&colors)[channels], Sink sink,
                  uint16_t grid = 0x2124, bool bridge = false) {
         constexpr int tile_w = 12, tile_h = 4;
         uint32_t dirty[height/tile_h]{};
-        const Point empty{missing,missing,missing};
+        const Point empty{missing,missing,missing,missing};
         steps = std::min<unsigned>(width+1, std::max(1u,steps));
         // Interpolate only a short display scheduling gap with fresh telemetry.
         Point intermediate[3]{};
         bridge = bridge && steps > 1 && steps <= 4;
         if (bridge) {
             for (unsigned i=1; i<steps; ++i) {
-                for (int k=0; k<3; ++k) {
+                for (int k=0; k<channels; ++k) {
                     unsigned a=history.back()[k], b=point[k];
                     intermediate[i-1][k] = a == missing || b == missing ? missing :
                         (a*(steps-i) + b*i + steps/2)/steps;
@@ -43,7 +44,7 @@ public:
         } else {
             for (int x=0; x<width; ++x) {
                 const auto &a = future(x), &b = future(x+1);
-                for (int k=0; k<3; ++k) {
+                for (int k=0; k<channels; ++k) {
                     auto old = segment(history[x][k],history[x+1][k]);
                     auto next = segment(a[k],b[k]);
                     if (old == next) continue;
@@ -71,7 +72,7 @@ public:
                 for (int y=0; y<tile_h; ++y)
                     std::fill_n(pixels.data()+y*stride, stride, (y+y0)%24 ? 0 : grid);
                 for (int x=x0; x<x1; ++x) {
-                    for (int k=0; k<3; ++k) {
+                    for (int k=0; k<channels; ++k) {
                         auto span = segment(history[x][k],history[x+1][k]);
                         for (int y=std::max<int>(y0,span.first); y<std::min<int>(y0+tile_h,span.second+1); ++y)
                             pixels[(y-y0)*stride+x-x0] = colors[k];

@@ -64,7 +64,7 @@ void monitor_report() {
         "\"tx_bytes\":%llu,\"rx_bytes\":%llu,\"sd_bytes\":%llu,\"tx_packets\":%llu,\"rx_packets\":%llu,"
         "\"sd_write_bytes\":%llu,\"sd_write_Bps\":%u,\"send_errors\":%llu,\"tx_Bps\":%u,\"rx_Bps\":%u,\"sd_Bps\":%u,\"frames\":%llu,"
         "\"missed\":%llu,\"frame_p99_le_ms\":%u,\"gap_max_us\":%u,\"render_max_us\":%u,\"min_heap\":%u,\"touches\":%u,\"service_core\":%d,\"display_core\":%d}\n",
-        state.epoch,f.details ? "details" : "live",state.mounted,state.online,name(),s.time_us,s.rates_at_us,s.udp.tx_bytes,s.udp.rx_bytes,s.sd_bytes,s.udp.tx_packets,
+        state.epoch,f.page ? f.page : "live",state.mounted,state.online,name(),s.time_us,s.rates_at_us,s.udp.tx_bytes,s.udp.rx_bytes,s.sd_bytes,s.udp.tx_packets,
         s.udp.rx_packets,s.sd_write_bytes,s.sd_write_bps,s.udp.send_errors,s.tx_bps,s.rx_bps,s.sd_bps,f.frames,f.missed,f.p99_ms,f.gap_max_us,f.render_max_us,state.min_heap,f.taps,xPortGetCoreID(),available ? 0 : -1);
 }
 void monitor_status(bool mounted, bool online, uint32_t ip, uint16_t port) {

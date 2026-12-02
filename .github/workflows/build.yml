@@ -34,6 +34,7 @@ jobs:
       - run: cargo +1.96.0 build --release --workspace --locked --all-features
       - name: Exercise native binaries
         run: |
+          python tests/wifi_tool.py
           target/release/kura-fetch --help
           target/release/kura-object --help
           target/release/kura-probe "$RUNNER_TEMP" 65536
@@ -44,8 +45,12 @@ jobs:
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
           python tests/fetch.py build
+          c++ -std=c++17 -O2 tests/touch_coords.cpp -o "$RUNNER_TEMP/touch-coords"
+          "$RUNNER_TEMP/touch-coords"
           c++ -std=c++17 -O2 tests/flow_plot.cpp -o "$RUNNER_TEMP/plot"
           "$RUNNER_TEMP/plot"
+          c++ -std=c++17 -O2 tests/network_menu.cpp -o "$RUNNER_TEMP/network-menu"
+          "$RUNNER_TEMP/network-menu"
           c++ -std=c++17 -O2 -Iports/posix -Iinclude tests/node_metrics.cpp -o "$RUNNER_TEMP/metrics"
           "$RUNNER_TEMP/metrics"
       - name: Test object authentication, recovery and persistence

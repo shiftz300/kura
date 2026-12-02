@@ -16,6 +16,8 @@
 #include "kura/window.h"
 #ifdef KURA_MONITOR
 #include "monitor.hpp"
+#include "dashboard.hpp"
+#include "network_ui.hpp"
 #include "object_store.hpp"
 #include "object_wire.hpp"
 #endif
@@ -37,7 +39,7 @@ alignas(4) static uint8_t io_buffer[io_size];
 alignas(4) static uint8_t packet[KURA_UDP_PACKET+1];
 static bool mounted;
 static bool high_clock;
-static bool lan_active, owns_bench_file;
+static bool lan_active, bench_active, owns_bench_file;
 static uint8_t *large_cache;
 static kura_pages pages;
 static kura_window *page_slots;
@@ -91,7 +93,7 @@ static int service_once()
 #else
     int err = kura_udp_serve_one(listener, generation, &cached, packet, sizeof(packet));
 #endif
-    if (lan_active && !err) lan_last_activity = millis();
+    if (bench_active && !err) lan_last_activity = millis();
     if (err == EAGAIN || err == EWOULDBLOCK || err == ETIMEDOUT || err == EINTR) return 0;
     return err;
 }
@@ -165,50 +167,84 @@ static int stop_service()
     if (owns_bench_file && !sd.remove(bench_path) && !err) err = EIO;
     owns_bench_file = false;
     release_cache();
-    int stopped = lan_active ? kura_sta_stop() : kura_ap_stop();
+    int stopped = kura_wifi_stop();
+    bench_active = false;
     lan_active = false;
 #ifdef KURA_MONITOR
     monitor_status(mounted, false, 0, port);
+    kura_ui_idle();
 #endif
     return err ? err : stopped;
 }
 
-static int start_service(const char *path, bool show_credentials, size_t cache_size = read_cache_size)
+struct StationCredentials {
+    uint8_t ssid[32]{}, pass[64]{};
+    size_t ssid_len = 0, pass_len = 0;
+    ~StationCredentials() { mbedtls_platform_zeroize(pass, sizeof(pass)); }
+};
+
+// Called on the service core while the hardware entropy source is enabled.
+// A host can reconnect to the same SSID after switching between KUD1 and KOW1.
+static const char *boot_ap_password()
+{
+    static char password[33];
+    if (!password[0]) {
+        uint8_t raw[16];
+        esp_fill_random(raw,sizeof(raw));
+        for (size_t i = 0; i < sizeof(raw); ++i)
+            snprintf(password + 2*i,3,"%02x",raw[i]);
+        mbedtls_platform_zeroize(raw,sizeof(raw));
+    }
+    return password;
+}
+
+static int start_service(const char *path, bool show_credentials, size_t cache_size = read_cache_size,
+                         const StationCredentials *station = nullptr)
 {
     if (!mounted) return ENODEV;
     if (listener >= 0) return EBUSY;
     if (path[0] != '/' || strlen(path) >= 256) return EINVAL;
+    int err = kura_wifi_stop();
+    if (err) return err;
     if (!published_file.open(path, O_RDONLY)) return ENOENT;
     if (!published_file.isFile()) {
         published_file.close();
         return EINVAL;
     }
     source = kura_sdfat_file(published_file, published_file.fileSize(), false);
-    int err = reserve_cache(cache_size, cache_size > read_cache_size);
+    err = reserve_cache(cache_size, cache_size > read_cache_size);
     if (!err) err = bind_cache(cache_size);
     if (err) { published_file.close(); release_cache(); return err; }
-    char password[33];
-    uint8_t entropy[16];
     // The storage-only board does not use ADC. Enable the ESP32 entropy source
     // briefly while the radio is off, then release it before Wi-Fi starts.
     bootloader_random_enable();
-    esp_fill_random(entropy, sizeof(entropy));
+    const char *password = station ? nullptr : boot_ap_password();
     do { esp_fill_random(&generation, sizeof(generation)); } while (!generation);
     bootloader_random_disable();
-    for (size_t i = 0; i < sizeof(entropy); ++i)
-        snprintf(password + 2*i, 3, "%02x", entropy[i]);
-    err = kura_ap_start(password, address);
-    if (err) { published_file.close(); release_cache(); return err; }
-    err = open_listener();
-    if (err) { stop_service(); return err; }
+    int channel = 0, rssi = 0;
+    err = station ? kura_sta_start(station->ssid,station->ssid_len,station->pass,station->pass_len,address,channel,rssi)
+                  : kura_ap_start(password,address);
+    if (!err) {
+        lan_active = station != nullptr;
+        err = open_listener();
+        if (err) stop_service();
+        else {
 #ifdef KURA_MONITOR
-    monitor_status(mounted, true, address, port);
+            monitor_status(mounted,true,address,port);
+            kura_ui_online(lan_active, station ? station->ssid : nullptr, station ? station->ssid_len : 0,
+                           station ? nullptr : password, nullptr, address, port);
 #endif
-    if (show_credentials) {
-        Serial.printf("SSID=Kura-CYD WPA2=%s IP=%s udp_port=%u file=%s\n",
-                      password, address.toString().c_str(), port, path);
+            if (show_credentials) {
+                if (!station) Serial.printf("SSID=Kura-CYD WPA2=%s IP=%s udp_port=%u file=%s\n",
+                                            password,address.toString().c_str(),port,path);
+                Serial.printf("FILE_READY ip=%s port=%u\n",address.toString().c_str(),port);
+            }
+        }
+    } else {
+        published_file.close();
+        release_cache();
     }
-    return 0;
+    return err;
 }
 
 static uint8_t sample(size_t address)
@@ -283,54 +319,65 @@ static bool decode(char *hex, uint8_t *dst, size_t cap, size_t &size)
     return true;
 }
 
+// Consume exactly two space-delimited hexadecimal fields. For file publication
+// the remainder is the original absolute path, including internal spaces.
+static int parse_station(char *args, StationCredentials &station, char **path = nullptr)
+{
+    char *second = strchr(args, ' ');
+    if (!second) return EINVAL;
+    *second++ = 0;
+    char *rest = strchr(second, ' ');
+    if (path) {
+        if (!rest || rest[1] != '/') return EINVAL;
+        *rest++ = 0;
+        *path = rest;
+    } else if (rest) return EINVAL;
+    if (!decode(args,station.ssid,sizeof(station.ssid),station.ssid_len) || !station.ssid_len ||
+        !decode(second,station.pass,sizeof(station.pass),station.pass_len) || station.pass_len < 8)
+        return EINVAL;
+    return 0;
+}
+
+static int serve_lan(char *args, size_t cache_size)
+{
+    StationCredentials station;
+    char *path;
+    int err = parse_station(args,station,&path);
+    return err ? err : start_service(path,true,cache_size,&station);
+}
+
 #ifdef KURA_MONITOR
-static int start_objects(char *credentials)
+static int start_objects(const StationCredentials *station)
 {
     if (listener >= 0) return EBUSY;
     if (!mounted) return ENODEV;
-    uint8_t ssid[32]{}, pass[64]{};
-    size_t ssid_len = 0, pass_len = 0;
-    if (credentials) {
-        char *space = strchr(credentials, ' ');
-        if (!space) return EINVAL;
-        *space = 0;
-        if (!decode(credentials, ssid, sizeof(ssid), ssid_len) ||
-            !decode(space+1, pass, sizeof(pass), pass_len)) {
-            mbedtls_platform_zeroize(pass,sizeof(pass));
-            return EINVAL;
-        }
-    }
-    int err = object_store_open(sd);
-    if (err) { mbedtls_platform_zeroize(pass,sizeof(pass)); return err; }
-    uint8_t entropy[16];
-    char wifi_key[33];
+    int err = kura_wifi_stop();
+    if (!err) err = object_store_open(sd);
+    if (err) return err;
     bootloader_random_enable();
     esp_fill_random(object_secret, sizeof(object_secret));
-    esp_fill_random(entropy, sizeof(entropy));
+    const char *wifi_key = station ? nullptr : boot_ap_password();
     bootloader_random_disable();
-    for (size_t i=0; i<sizeof(entropy); ++i)
-        snprintf(wifi_key+2*i, 3, "%02x",entropy[i]);
-    mbedtls_platform_zeroize(entropy,sizeof(entropy));
     int channel = 0, rssi = 0;
-    err = credentials ? kura_sta_start(ssid, ssid_len, pass, pass_len, address, channel, rssi)
-                      : kura_ap_start(wifi_key, address);
-    mbedtls_platform_zeroize(pass,sizeof(pass));
+    err = station ? kura_sta_start(station->ssid,station->ssid_len,station->pass,station->pass_len,address,channel,rssi)
+                  : kura_ap_start(wifi_key,address);
     if (!err) {
-        lan_active = credentials != nullptr;
+        lan_active = station != nullptr;
         object_active = true;
         err = open_listener();
         if (!err) {
-            if (!credentials) Serial.printf("SSID=Kura-CYD WPA2=%s\n", wifi_key);
+            if (!station) Serial.printf("SSID=Kura-CYD WPA2=%s\n", wifi_key);
             Serial.printf("OBJECT_READY ip=%s port=%u max_bytes=16777216 key=", address.toString().c_str(),port);
             for (uint8_t byte : object_secret) Serial.printf("%02x", byte);
             Serial.println();
             monitor_status(mounted,true,address,port);
+            kura_ui_online(lan_active, station ? station->ssid : nullptr, station ? station->ssid_len : 0,
+                           station ? nullptr : wifi_key,object_secret,address,port);
         } else stop_service();
     } else {
         object_store_close();
         mbedtls_platform_zeroize(object_secret,sizeof(object_secret));
     }
-    mbedtls_platform_zeroize(wifi_key,sizeof(wifi_key));
     return err;
 }
 #endif
@@ -364,7 +411,7 @@ static int lan_bench(char *args)
         err = kura_sta_start(ssid, n, pass, m, address, channel, rssi);
     mbedtls_platform_zeroize(pass, sizeof(pass));
     if (err) { release_cache(); return err; }
-    lan_active = true;
+    lan_active = bench_active = true;
     do { esp_fill_random(&generation, sizeof(generation)); } while (!generation);
     err = prepare_lan_source(use_sd, bytes, cache_size);
 #ifdef KURA_UDP_PROFILE
@@ -375,6 +422,7 @@ static int lan_bench(char *args)
     lan_last_activity = millis();
 #ifdef KURA_MONITOR
     monitor_status(mounted, true, address, port);
+    kura_ui_online(true,ssid,n,nullptr,nullptr,address,port);
 #endif
     Serial.printf("LAN_READY ip=%s port=%u channel=%d rssi=%d source=%s bytes=%u cache=%u free_heap=%u\n",
                   address.toString().c_str(), port, channel, rssi, mode, (unsigned)bytes,
@@ -392,7 +440,7 @@ static int raw_burst(char *args)
 #ifdef KURA_MONITOR
     if (object_active) return EBUSY;
 #endif
-    if (!lan_active || listener < 0) return ENOTCONN;
+    if (!bench_active || listener < 0) return ENOTCONN;
     if (sscanf(args, "%15s %u %u %c", ip, &peer_port, &rate, &extra) != 3 ||
         peer_port < 1024 || peer_port > 65535 || !rate || rate > 32) return EINVAL;
     struct sockaddr_in peer = {};
@@ -496,6 +544,18 @@ static int selftest()
     return err;
 }
 
+static void print_help()
+{
+    Serial.println("KUD1  AP: serve /path | serve64 /path");
+    Serial.println("KUD1 STA: serve-lan SSID_HEX PASSWORD_HEX /path | serve64-lan SSID_HEX PASSWORD_HEX /path");
+#ifdef KURA_MONITOR
+    Serial.println("KOW1  AP: objects");
+    Serial.println("KOW1 STA: objects-lan SSID_HEX PASSWORD_HEX");
+    Serial.println("USB: stats | view live/details | tap X Y | monitor off/stats/screen | info /path");
+#endif
+    Serial.println("Control: stop | help. Diagnostics: selftest | lanbench");
+}
+
 void setup()
 {
     Serial.begin(115200);
@@ -521,15 +581,58 @@ void setup()
     if (!mounted) Serial.printf("mount failed code=%u data=%u\n", sd.sdErrorCode(), sd.sdErrorData());
 #ifdef KURA_MONITOR
     monitor_status(mounted, false, 0, port);
-    Serial.println("Kura ready. USB: stats | view live/details | monitor off/stats/screen | info /path | serve /path | objects | stop");
-#else
-    Serial.println("Kura ready. Commands: serve /path, serve64 /path, stop, selftest, lanbench");
 #endif
+    Serial.println("Kura ready. Type help for AP and STA commands.");
+    print_help();
 }
+
+#ifdef KURA_MONITOR
+static void handle_network_touch()
+{
+    KuraRequest request;
+    if (!kura_ui_receive(request)) return;
+    int err = 0;
+    switch (request.action) {
+    case KuraAction::Scan: {
+        KuraNetworks networks{};
+        err = kura_wifi_scan(networks);
+        if (!err) kura_ui_scanned(networks);
+        break;
+    }
+    case KuraAction::Join: {
+        StationCredentials station;
+        station.ssid_len = strlen(request.ssid);
+        station.pass_len = strlen(request.password);
+        memcpy(station.ssid, request.ssid, station.ssid_len);
+        memcpy(station.pass, request.password, station.pass_len);
+        mbedtls_platform_zeroize(request.password, sizeof(request.password));
+        err = start_objects(&station);
+        break;
+    }
+    case KuraAction::Hotspot:
+        err = start_objects(nullptr);
+        break;
+    case KuraAction::Stop:
+        err = listener >= 0 ? stop_service() : kura_wifi_stop();
+        if (!err) kura_ui_idle();
+        break;
+    }
+    if (err) kura_ui_failed(err);
+}
+
+static int serial_tap(const char *args)
+{
+    unsigned x, y;
+    char extra;
+    if (sscanf(args,"%u %u %c",&x,&y,&extra) != 2 || x >= 320 || y >= 240) return EINVAL;
+    return dashboard_tap(x,y) ? 0 : EBUSY;
+}
+#endif
 
 void loop()
 {
-    static char line[272];
+    // Prefix + two hex fields (64 + 128 chars) + separators + 255-byte path.
+    static char line[464];
     static size_t used;
     static bool overflow;
     while (Serial.available()) {
@@ -543,10 +646,16 @@ void loop()
         line[used] = 0;
         int err = EINVAL;
         if (overflow) err = ENAMETOOLONG;
+        else if (!strcmp(line, "help")) { print_help(); err = 0; }
 #ifdef KURA_MONITOR
         else if (!strcmp(line, "objects")) err = start_objects(nullptr);
-        else if (!strncmp(line, "objects-lan ", 12)) err = start_objects(line+12);
+        else if (!strncmp(line, "objects-lan ", 12)) {
+            StationCredentials station;
+            err = parse_station(line+12,station);
+            if (!err) err = start_objects(&station);
+        }
         else if (!strcmp(line, "stats")) { monitor_report(); err = 0; }
+        else if (!strncmp(line, "tap ", 4)) err = serial_tap(line+4);
         else if (!strncmp(line, "view ", 5)) err = monitor_view(line+5);
         else if (!strncmp(line, "info /", 6)) {
             FsFile object;
@@ -560,7 +669,7 @@ void loop()
         }
         else if (!strncmp(line, "monitor ", 8)) err = monitor_mode(line+8);
 #endif
-        else if (!strcmp(line, "stop")) err = listener >= 0 ? stop_service() : 0;
+        else if (!strcmp(line, "stop")) err = listener >= 0 ? stop_service() : kura_wifi_stop();
 #ifdef KURA_UDP_PROFILE
         else if (!strcmp(line, "profile start") && lan_active)
             err = profile_begin(listener, generation, cached.extent);
@@ -569,6 +678,8 @@ void loop()
         else if (!strncmp(line, "burst ", 6)) err = raw_burst(line+6);
         else if (!strncmp(line, "lanbench ", 9)) err = lan_bench(line+9);
         else if (!strcmp(line, "selftest")) err = selftest();
+        else if (!strncmp(line, "serve-lan ", 10)) err = serve_lan(line+10,read_cache_size);
+        else if (!strncmp(line, "serve64-lan ", 12)) err = serve_lan(line+12,65536);
         else if (!strncmp(line, "serve64 ", 8)) err = start_service(line+8, true, 65536);
         else if (!strncmp(line, "serve ", 6)) err = start_service(line+6, true);
         Serial.printf("command errno=%d\n", err);
@@ -576,12 +687,23 @@ void loop()
         used = 0;
         overflow = false;
     }
-    if (listener >= 0) {
-        if (lan_active &&
 #ifdef KURA_MONITOR
-            !object_active &&
+    handle_network_touch();
 #endif
-            millis()-lan_last_activity > 180000) { stop_service(); return; }
+    if (listener >= 0) {
+        static uint32_t link_check_ms;
+        if (lan_active && millis()-link_check_ms >= 1000) {
+            link_check_ms = millis();
+            if (kura_sta_disconnected()) {
+                int err = stop_service();
+                Serial.printf("STA disconnected errno=%d; service stopped\n", err ? err : ENETDOWN);
+#ifdef KURA_MONITOR
+                kura_ui_failed(err ? err : ENETDOWN);
+#endif
+                return;
+            }
+        }
+        if (bench_active && millis()-lan_last_activity > 180000) { stop_service(); return; }
         int err = service_once();
         if (err && err != ENOBUFS && err != EAGAIN && err != EINTR) {
             Serial.printf("UDP publication failed errno=%d\n", err);
