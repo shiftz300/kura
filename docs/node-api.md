@@ -18,12 +18,25 @@
 ![流量视图](images/cyd-traffic.png)
 ![节点详情视图](images/cyd-details.png)
 
+## 写入与读取托管对象
+
+在 USB 串口输入 `objects`。节点建立临时 WPA2 接入点，并在 USB 输出 `OBJECT_READY`、地址、端口和本次会话的 64 个十六进制字符组成的密钥。把密钥放入客户端环境变量 `KURA_OBJECT_KEY`。例如在 macOS 的 zsh 中执行 `read -rs 'KURA_OBJECT_KEY?Session key: '; export KURA_OBJECT_KEY` 后粘贴密钥。每次重新启动对象服务都使用新的密钥。设备一次运行文件发布或对象服务中的一种，USB 输入 `stop` 可退出当前模式。
+
+```sh
+kura-object 192.168.4.1:9042 put preset-a ./preset.bin
+kura-object 192.168.4.1:9042 stat preset-a
+kura-object 192.168.4.1:9042 get preset-a ./downloaded-preset.bin
+```
+
+对象使用 1–32 字节小写键、大小不超过 16 MiB，每次可以暂存一个上传事务。首次创建和更新沿用同一个 `put`，客户端自动取得旧代并提交，提交后重新下载并比较 SHA-256。远程客户端只能访问专用对象目录。KUD1 的 `serve /path` 仍以只读形式发布普通文件。在现有无线网测试时可通过 USB 发送 `objects-lan SSID_HEX PASSWORD_HEX`，参数为原始字节的十六进制编码。[KOW1 报文与事务约定](object-protocol.md)
+
 ## 快照字段
 
 | 字段 | 单位与含义 |
 |---|---|
 | `v`, `epoch_us`, `time_us`, `rates_at_us` | 版本、统计周期起点、快照时刻、最近一次速率采样。时间为启动后单调微秒数。重启或开启新周期后，重新取差分基线。 |
 | `tx_bytes`, `rx_bytes`, `tx_packets`, `rx_packets`, `send_errors` | 本服务 socket 提交成功的报文和取出的报文。包含协议头与重复传输；超长接收报文按实际复制字节数统计。 |
+| `sd_write_bytes`, `sd_write_Bps` | 对象 payload 已确认写入字节及写速率，提交校验回读计入读取。 |
 | `sd_bytes` | 发布文件在缓存之下由适配器确认读取的字节数。RAM 测试源为零。 |
 | `tx_Bps`, `rx_Bps`, `sd_Bps` | 以相邻采样的实际间隔计算的字节/秒。数值显示采用 KiB/s，曲线的 RX 分量放大 16 倍。 |
 | `mode`, `view`, `mounted`, `online`, `touches` | 采集模式、显示视图、SD 挂载状态、发布状态、本统计周期已处理的触摸操作。 |

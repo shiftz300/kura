@@ -6,6 +6,10 @@ Kura 是一个面向不同存储设备的 Rust backend。应用打开一个资�
 
 使用 CYD 集成节点固件 `cyd_monitor`，在 115200 波特率串口输入 `serve /music/sample.wav`，电脑加入串口给出的临时接入点，然后执行 `kura-fetch HOST:PORT ./sample.wav`。文件名和地址以实际输出为准。轻触屏幕可切换流量与节点详情。`stats` 提供与屏幕共用的统计数据。`stop` 结束发布。[节点管理 API](docs/node-api.md) · [固件安装](docs/cyd-firmware.md) · [实板对照](docs/cyd-validation.md) · [各平台包与发布](docs/release.md)
 
+## 从桌面双向读写
+
+在节点 USB 串口输入 `objects`，连接节点显示的无线接入点，将 USB 返回的会话密钥设置为环境变量 `KURA_OBJECT_KEY`。使用 `kura-object HOST:PORT put preset-a ./preset.bin` 上传，`kura-object HOST:PORT get preset-a ./copy.bin` 取回。对象写入具有版本冲突检查、显式提交和整对象校验。[事务 API](docs/object-protocol.md) · [节点操作](docs/node-api.md)
+
 ## 代码边界
 
 | 组件 | 职责 |

@@ -250,21 +250,7 @@ fn stream(
 /// its contents, then publish without replacing an existing destination. Supply a
 /// trusted SHA-256 to verify the remote contents against an independent reference.
 pub fn download(peer: SocketAddr, dest: &Path, expected: Option<[u8; 32]>) -> io::Result<Download> {
-    match fs::symlink_metadata(dest) {
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "destination exists",
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
-    }
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut tmp = NamedTempFile::new_in(parent)?;
+    let mut tmp = staging_file(dest)?;
     let socket = UdpSocket::bind(if peer.is_ipv6() {
         "[::]:0"
     } else {
@@ -283,6 +269,33 @@ pub fn download(peer: SocketAddr, dest: &Path, expected: Option<[u8; 32]>) -> io
             "download integrity mismatch",
         ));
     }
+    publish(tmp, dest, sha256)?;
+    Ok(Download {
+        bytes: info.offset,
+        retries,
+        sha256,
+    })
+}
+
+fn staging_file(dest: &Path) -> io::Result<NamedTempFile> {
+    match fs::symlink_metadata(dest) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination exists",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    NamedTempFile::new_in(parent)
+}
+
+fn publish(mut tmp: NamedTempFile, dest: &Path, sha256: [u8; 32]) -> io::Result<()> {
     let file = tmp.as_file_mut();
     file.sync_all()?;
     file.rewind()?;
@@ -302,9 +315,7 @@ pub fn download(peer: SocketAddr, dest: &Path, expected: Option<[u8; 32]>) -> io
         ));
     }
     tmp.persist_noclobber(dest)?;
-    Ok(Download {
-        bytes: info.offset,
-        retries,
-        sha256,
-    })
+    Ok(())
 }
+
+pub mod object;

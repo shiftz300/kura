@@ -16,6 +16,8 @@
 #include "kura/window.h"
 #ifdef KURA_MONITOR
 #include "monitor.hpp"
+#include "object_store.hpp"
+#include "object_wire.hpp"
 #endif
 
 static constexpr uint16_t port = 9042;
@@ -49,11 +51,43 @@ static bool mount_baseline()
     return sd.begin(SdSpiConfig(CYD_SD_CS, DEDICATED_SPI, SD_SCK_MHZ(20), &card_spi));
 }
 
+#ifdef KURA_MONITOR
+static bool object_active;
+static uint8_t object_secret[32];
+static int serve_object()
+{
+    // File-serving cache storage is idle while the dedicated object endpoint is active.
+    static_assert(2*KOW1_MAX_PACKET+1 <= sizeof(io_buffer), "object packets fit");
+    auto *request = io_buffer;
+    auto *response = io_buffer + KOW1_MAX_PACKET+1;
+    sockaddr_storage peer{};
+    socklen_t addr_len = sizeof(peer);
+    object_tick(millis());
+    ssize_t n = recvfrom(listener, request, KOW1_MAX_PACKET+1, 0, (sockaddr *)&peer, &addr_len);
+    if (n < 0) return errno;
+    auto *traffic = monitor_udp();
+    if (traffic) { traffic->rx_bytes += n; ++traffic->rx_packets; }
+    if (n > (ssize_t)KOW1_MAX_PACKET) return 0;
+    const uint64_t before_read = object_read_bytes(), before_write = object_write_bytes();
+    size_t reply = object_dispatch(object_secret, request, n, response, KOW1_MAX_PACKET);
+    monitor_storage_io(object_read_bytes()-before_read, object_write_bytes()-before_write);
+    if (!reply) return 0;
+    ssize_t sent = sendto(listener, response, reply, 0, (sockaddr *)&peer, addr_len);
+    if (sent != (ssize_t)reply) {
+        int err = sent < 0 ? errno : EIO;
+        if (traffic) ++traffic->send_errors;
+        return err;
+    }
+    if (traffic) { traffic->tx_bytes += reply; ++traffic->tx_packets; }
+    return 0;
+}
+#endif
+
 static int service_once()
 {
 #ifdef KURA_MONITOR
     monitor_tick();
-    int err = kura_udp_serve_counted(listener, generation, &cached, packet, sizeof(packet), monitor_udp());
+    int err = object_active ? serve_object() : kura_udp_serve_counted(listener, generation, &cached, packet, sizeof(packet), monitor_udp());
 #else
     int err = kura_udp_serve_one(listener, generation, &cached, packet, sizeof(packet));
 #endif
@@ -116,6 +150,13 @@ static int stop_service()
 {
 #ifdef KURA_UDP_PROFILE
     profile_stop();
+#endif
+#ifdef KURA_MONITOR
+    if (object_active) {
+        object_store_close();
+        object_active = false;
+        mbedtls_platform_zeroize(object_secret, sizeof(object_secret));
+    }
 #endif
     int err = 0;
     if (listener >= 0 && close(listener)) err = errno;
@@ -242,6 +283,58 @@ static bool decode(char *hex, uint8_t *dst, size_t cap, size_t &size)
     return true;
 }
 
+#ifdef KURA_MONITOR
+static int start_objects(char *credentials)
+{
+    if (listener >= 0) return EBUSY;
+    if (!mounted) return ENODEV;
+    uint8_t ssid[32]{}, pass[64]{};
+    size_t ssid_len = 0, pass_len = 0;
+    if (credentials) {
+        char *space = strchr(credentials, ' ');
+        if (!space) return EINVAL;
+        *space = 0;
+        if (!decode(credentials, ssid, sizeof(ssid), ssid_len) ||
+            !decode(space+1, pass, sizeof(pass), pass_len)) {
+            mbedtls_platform_zeroize(pass,sizeof(pass));
+            return EINVAL;
+        }
+    }
+    int err = object_store_open(sd);
+    if (err) { mbedtls_platform_zeroize(pass,sizeof(pass)); return err; }
+    uint8_t entropy[16];
+    char wifi_key[33];
+    bootloader_random_enable();
+    esp_fill_random(object_secret, sizeof(object_secret));
+    esp_fill_random(entropy, sizeof(entropy));
+    bootloader_random_disable();
+    for (size_t i=0; i<sizeof(entropy); ++i)
+        snprintf(wifi_key+2*i, 3, "%02x",entropy[i]);
+    mbedtls_platform_zeroize(entropy,sizeof(entropy));
+    int channel = 0, rssi = 0;
+    err = credentials ? kura_sta_start(ssid, ssid_len, pass, pass_len, address, channel, rssi)
+                      : kura_ap_start(wifi_key, address);
+    mbedtls_platform_zeroize(pass,sizeof(pass));
+    if (!err) {
+        lan_active = credentials != nullptr;
+        object_active = true;
+        err = open_listener();
+        if (!err) {
+            if (!credentials) Serial.printf("SSID=Kura-CYD WPA2=%s\n", wifi_key);
+            Serial.printf("OBJECT_READY ip=%s port=%u max_bytes=16777216 key=", address.toString().c_str(),port);
+            for (uint8_t byte : object_secret) Serial.printf("%02x", byte);
+            Serial.println();
+            monitor_status(mounted,true,address,port);
+        } else stop_service();
+    } else {
+        object_store_close();
+        mbedtls_platform_zeroize(object_secret,sizeof(object_secret));
+    }
+    mbedtls_platform_zeroize(wifi_key,sizeof(wifi_key));
+    return err;
+}
+#endif
+
 static int lan_bench(char *args)
 {
     if (listener >= 0) return EBUSY;
@@ -296,6 +389,9 @@ static int raw_burst(char *args)
 {
     char ip[16], extra;
     unsigned peer_port, rate;
+#ifdef KURA_MONITOR
+    if (object_active) return EBUSY;
+#endif
     if (!lan_active || listener < 0) return ENOTCONN;
     if (sscanf(args, "%15s %u %u %c", ip, &peer_port, &rate, &extra) != 3 ||
         peer_port < 1024 || peer_port > 65535 || !rate || rate > 32) return EINVAL;
@@ -425,7 +521,7 @@ void setup()
     if (!mounted) Serial.printf("mount failed code=%u data=%u\n", sd.sdErrorCode(), sd.sdErrorData());
 #ifdef KURA_MONITOR
     monitor_status(mounted, false, 0, port);
-    Serial.println("Kura ready. USB: stats | view live/details | monitor off/stats/screen | info /path | serve /path | stop");
+    Serial.println("Kura ready. USB: stats | view live/details | monitor off/stats/screen | info /path | serve /path | objects | stop");
 #else
     Serial.println("Kura ready. Commands: serve /path, serve64 /path, stop, selftest, lanbench");
 #endif
@@ -448,6 +544,8 @@ void loop()
         int err = EINVAL;
         if (overflow) err = ENAMETOOLONG;
 #ifdef KURA_MONITOR
+        else if (!strcmp(line, "objects")) err = start_objects(nullptr);
+        else if (!strncmp(line, "objects-lan ", 12)) err = start_objects(line+12);
         else if (!strcmp(line, "stats")) { monitor_report(); err = 0; }
         else if (!strncmp(line, "view ", 5)) err = monitor_view(line+5);
         else if (!strncmp(line, "info /", 6)) {
@@ -479,7 +577,11 @@ void loop()
         overflow = false;
     }
     if (listener >= 0) {
-        if (lan_active && millis()-lan_last_activity > 180000) { stop_service(); return; }
+        if (lan_active &&
+#ifdef KURA_MONITOR
+            !object_active &&
+#endif
+            millis()-lan_last_activity > 180000) { stop_service(); return; }
         int err = service_once();
         if (err && err != ENOBUFS && err != EAGAIN && err != EINTR) {
             Serial.printf("UDP publication failed errno=%d\n", err);

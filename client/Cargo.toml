@@ -9,6 +9,12 @@ name = "kura-fetch"
 path = "src/main.rs"
 
 [dependencies]
+crc32fast = "1.5"
+hmac = "0.13"
 getrandom = "0.4"
 sha2 = "0.11"
 tempfile = "3.27"
+
+[[bin]]
+name = "kura-object"
+path = "src/object_cli.rs"

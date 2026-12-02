@@ -35,6 +35,7 @@ jobs:
       - name: Exercise native binaries
         run: |
           target/release/kura-fetch --help
+          target/release/kura-object --help
           target/release/kura-probe "$RUNNER_TEMP" 65536
       - name: Check POSIX protocol and embedded statistics
         if: runner.os == 'Linux'
@@ -47,6 +48,15 @@ jobs:
           "$RUNNER_TEMP/plot"
           c++ -std=c++17 -O2 -Iports/posix -Iinclude tests/node_metrics.cpp -o "$RUNNER_TEMP/metrics"
           "$RUNNER_TEMP/metrics"
+      - name: Test object authentication, recovery and persistence
+        if: runner.os == 'Linux'
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Ifirmware/cyd-node \
+              tests/object_wire.cpp firmware/cyd-node/object_wire.cpp -lcrypto -o "$RUNNER_TEMP/object-wire"
+          "$RUNNER_TEMP/object-wire"
+          c++ -std=c++17 -Wall -Wextra -Werror -Itests/object-shim -Ifirmware/cyd-node \
+              firmware/cyd-node/object_store.cpp tests/object_store.cpp -o "$RUNNER_TEMP/object-store"
+          "$RUNNER_TEMP/object-store"
       - run: python tools/package_release.py ${{ matrix.package }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
