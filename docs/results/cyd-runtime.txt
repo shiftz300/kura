@@ -1,0 +1,18 @@
+kura-board-idf-1
+I (97133) kura: sweep wall_us=96799993 owner_cpu_us=82875820
+I (97133) kura: sweep=ok errno=0 internal heap low-water=289236 bytes
+kura-board-idf-2
+I (94453) kura: sweep wall_us=94119997 owner_cpu_us=80368878
+I (94453) kura: sweep=ok errno=0 internal heap low-water=289192 bytes
+kura-board-idf-3
+I (95103) kura: sweep wall_us=94770283 owner_cpu_us=80865459
+I (95103) kura: sweep=ok errno=0 internal heap low-water=289700 bytes
+kura-board-stage-1
+I (8474) kura: remount and scratch cleanup: ok
+I (8484) kura: sweep=ok errno=0 internal heap low-water=313692 bytes
+kura-board-stage-2
+I (8504) kura: remount and scratch cleanup: ok
+I (8514) kura: sweep=ok errno=0 internal heap low-water=313692 bytes
+kura-board-stage-3
+I (8824) kura: remount and scratch cleanup: ok
+I (8834) kura: sweep=ok errno=0 internal heap low-water=313692 bytes

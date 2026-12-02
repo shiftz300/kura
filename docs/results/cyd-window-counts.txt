@@ -1,0 +1,30 @@
+kura-board-aligned-1
+window=0 workload=0 file_reads=2048 file_bytes=1048576
+window=0 workload=1 file_reads=2048 file_bytes=1048576
+window=0 workload=2 file_reads=2048 file_bytes=1048576
+window=4096 workload=0 file_reads=257 file_bytes=1049088
+window=4096 workload=1 file_reads=2038 file_bytes=1115136
+window=4096 workload=2 file_reads=2 file_bytes=4608
+window=16384 workload=0 file_reads=65 file_bytes=1049088
+window=16384 workload=1 file_reads=2018 file_bytes=1604608
+window=16384 workload=2 file_reads=2 file_bytes=16896
+kura-board-aligned-2
+window=0 workload=0 file_reads=2048 file_bytes=1048576
+window=0 workload=1 file_reads=2048 file_bytes=1048576
+window=0 workload=2 file_reads=2048 file_bytes=1048576
+window=4096 workload=0 file_reads=257 file_bytes=1049088
+window=4096 workload=1 file_reads=2038 file_bytes=1115136
+window=4096 workload=2 file_reads=2 file_bytes=4608
+window=16384 workload=0 file_reads=65 file_bytes=1049088
+window=16384 workload=1 file_reads=2018 file_bytes=1604608
+window=16384 workload=2 file_reads=2 file_bytes=16896
+kura-board-aligned-3
+window=0 workload=0 file_reads=2048 file_bytes=1048576
+window=0 workload=1 file_reads=2048 file_bytes=1048576
+window=0 workload=2 file_reads=2048 file_bytes=1048576
+window=4096 workload=0 file_reads=257 file_bytes=1049088
+window=4096 workload=1 file_reads=2038 file_bytes=1115136
+window=4096 workload=2 file_reads=2 file_bytes=4608
+window=16384 workload=0 file_reads=65 file_bytes=1049088
+window=16384 workload=1 file_reads=2018 file_bytes=1604608
+window=16384 workload=2 file_reads=2 file_bytes=16896

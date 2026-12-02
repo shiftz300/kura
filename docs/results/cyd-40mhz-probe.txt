@@ -1,0 +1,1 @@
+sweep failed: high-speed sector read failed, code=25 data=0 clock=40000000 Hz

@@ -1,0 +1,2 @@
+source,window,rtt_ms,mbps,jitter_ms,loss,seed,bytes,dropped_datagrams,read_retries,transfer_s,MiB_s,request_p99_ms
+file,1,20.0,8.0,2.0,0.01,19,1048576,13,13,24.72756,0.0404,113.092

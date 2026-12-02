@@ -1,0 +1,3 @@
+source,clients,chunk,depth,rtt_ms,mbps,jitter_ms,stall_rate,bytes,wall_s,MiB_s,ready_ms,first_ms,p50_ms,p95_ms,p99_ms,max_ms
+memory,1,8192,4,20.0,8.0,2.0,0.02,1048576,1.170601,0.854,4.529,34.649,32.877,55.505,63.291,71.191
+file,1,8192,4,20.0,8.0,2.0,0.02,1048576,1.170382,0.854,5.877,30.444,32.79,55.188,64.463,73.244

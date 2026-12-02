@@ -1,0 +1,2 @@
+ram_disk_GiB=64 fs=exFAT file_bytes=4294983680 remount=ok cross_4GiB=ok hot_verified_bytes=262144
+sweep=ok

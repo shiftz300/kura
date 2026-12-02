@@ -1,0 +1,21 @@
+menu "Kura CYD storage benchmark"
+config KURA_SD_CLOCK_KHZ
+    int "Requested SDSPI clock ceiling (kHz)"
+    range 400 20000
+    default 20000
+config KURA_BENCH_WRITE
+    bool "Create and verify an exclusive 1 MiB scratch file per sweep"
+    default n
+    help
+        Use a backed-up test card. Existing KURATMP.BIN is always preserved.
+config KURA_BENCH_COALESCE_ONLY
+    bool "Only measure sequential 512-byte writes with staging"
+    depends on KURA_BENCH_WRITE
+    default n
+config KURA_BENCH_LOOPBACK
+    bool "Measure SD-to-lwIP loopback with two range windows"
+    depends on KURA_BENCH_WRITE
+    depends on !KURA_BENCH_COALESCE_ONLY
+    select LWIP_NETIF_LOOPBACK
+    default n
+endmenu

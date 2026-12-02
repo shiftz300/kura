@@ -1,0 +1,6 @@
+/build*/
+/firmware/cyd/build*/
+/firmware/cyd/sdkconfig
+/firmware/cyd/sdkconfig.old
+__pycache__/
+.pio/

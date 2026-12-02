@@ -1,0 +1,7 @@
+SD clock=26666666 Hz fs_type=64 sectors=124669952 sector_bytes=512 cluster_bytes=131072 cache_bytes=4096 transport=UDP
+verified_bytes=1048576 udp_elapsed_us=2186521 retries=0 internal_8bit_low_water=117220
+command errno=0
+verified_bytes=1048576 udp_elapsed_us=2204382 retries=0 internal_8bit_low_water=116196
+command errno=0
+verified_bytes=1048576 udp_elapsed_us=2161591 retries=0 internal_8bit_low_water=116164
+command errno=0

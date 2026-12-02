@@ -1,0 +1,7 @@
+SD clock=26666666 Hz
+verified_bytes=1048576 client_elapsed_us=1071288 internal_8bit_low_water=114012
+command errno=0
+verified_bytes=1048576 client_elapsed_us=1065522 internal_8bit_low_water=113740
+command errno=0
+verified_bytes=1048576 client_elapsed_us=1075339 internal_8bit_low_water=112048
+command errno=0
