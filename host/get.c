@@ -1,6 +1,8 @@
 #include "udp.h"
 #include "file.h"
 #include <fcntl.h>
+#include <inttypes.h>
+#include <time.h>
 #include <errno.h>
 #include <netdb.h>
 #include <stdio.h>
@@ -73,14 +75,46 @@ static int save(const char *path, const kura_resource *source)
     return err;
 }
 
+static void report_retry(uint32_t id, unsigned timeout)
+{
+    fprintf(stderr, "READ_RETRY id=%" PRIu32 " rto_ms=%u\n", id, timeout);
+}
+
+static void report_winner(uint32_t id, unsigned attempt, unsigned elapsed)
+{
+    fprintf(stderr, "RETRIED_DATA id=%" PRIu32 " attempt=%u elapsed_ms=%u\n", id, attempt, elapsed);
+}
+
+// One millisecond bins. The overflow bucket reports the observed maximum.
+static uint64_t samples, latency_bins[1001];
+static unsigned maximum;
+static void completion(unsigned ms)
+{
+    ++samples;
+    ++latency_bins[ms < 1000 ? ms : 1000];
+    if (ms > maximum) maximum = ms;
+}
+static unsigned p99(void)
+{
+    uint64_t rank = samples - samples/100;
+    for (unsigned i = 0; i < 1000; ++i) {
+        if (rank <= latency_bins[i]) return i;
+        rank -= latency_bins[i];
+    }
+    return maximum;
+}
 int main(int argc, char **argv)
 {
+    bool tagged = argc > 1 && !strcmp(argv[1], "--trace-attempts");
+    bool trace = tagged || (argc > 1 && !strcmp(argv[1], "--trace-retries"));
+    bool stats = trace || (argc > 1 && !strcmp(argv[1], "--stats"));
+    if (stats) { --argc; ++argv; }
     if (argc != 4 && argc != 5) {
-        fprintf(stderr, "usage: kura-get HOST PORT NEW_FILE [WINDOW]\n");
+        fprintf(stderr, "usage: kura-get [--stats | --trace-retries | --trace-attempts] HOST PORT NEW_FILE [WINDOW]\n");
         return 2;
     }
     char *end = NULL;
-    long window = argc == 5 ? strtol(argv[4], &end, 10) : 8;
+    long window = argc == 5 ? strtol(argv[4], &end, 10) : KURA_UDP_DEFAULT_WINDOW;
     if ((end && *end) || window < 1 || window > KURA_UDP_MAX_WINDOW) return 2;
     int sock = dial(argv[1], argv[2]);
     if (sock < 0) return 1;
@@ -96,7 +130,18 @@ int main(int argc, char **argv)
     kura_udp peer;
     kura_resource src;
     int err = kura_udp_attach(&peer, sock, nonce, (unsigned)window, &src);
+    unsigned hello_retries = err ? 0 : peer.retries;
+    if (!err && stats) peer.on_completion_ms = completion;
+    if (!err && trace) peer.on_read_retry = report_retry;
+    if (!err && tagged) peer.on_retried_data = report_winner;
+    struct timespec start, finish;
+    if (!err && stats && clock_gettime(CLOCK_MONOTONIC, &start)) err = errno;
     if (!err) err = save(argv[3], &src);
+    if (!err && stats) {
+        if (clock_gettime(CLOCK_MONOTONIC, &finish)) err = errno;
+        else printf("bytes=%" PRIu64 " seconds=%.6f retries=%u hello_retries=%u read_p99_ms=%u read_max_ms=%u\n", src.extent,
+                    finish.tv_sec-start.tv_sec+(finish.tv_nsec-start.tv_nsec)*1e-9, peer.retries, hello_retries, p99(), maximum);
+    }
     if (close(sock) && !err) err = errno;
     if (err) fprintf(stderr, "download: %s\n", strerror(err));
     return err != 0;

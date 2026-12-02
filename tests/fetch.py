@@ -19,10 +19,14 @@ def run(build, src, out, mode):
         upstream = server.getsockname()
         client = None
         seen = set()
-        held = None
+        held = delayed_original = None
         with subprocess.Popen([build / "kura-udp-worker", "file", src], stdin=server) as worker:
             try:
-                with subprocess.Popen([build / "kura-get", "127.0.0.1", str(proxy.getsockname()[1]), out]) as cli:
+                argv = [build / "kura-get"]
+                if mode == "loss":
+                    argv.append("--trace-attempts")
+                argv.extend(["127.0.0.1", str(proxy.getsockname()[1]), out])
+                with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as cli:
                     try:
                         deadline = time.monotonic() + 12
                         while cli.poll() is None:
@@ -39,6 +43,11 @@ def run(build, src, out, mode):
                                 client = sender
                                 if mode == "loss" and first and (op == 1 or key == (3, 2)):
                                     continue
+                                # Deliver a late first-attempt DATA once request 5 times out.
+                                if mode == "loss" and op == 3 and ident == (1 << 29) + 5 and delayed_original:
+                                    proxy.sendto(delayed_original, client)
+                                    delayed_original = None
+                                    continue
                                 proxy.sendto(packet, upstream)
                             elif client:
                                 if mode == "timeout" and op == 4:
@@ -52,6 +61,9 @@ def run(build, src, out, mode):
                                                      + bytes(value), client)
                                         proxy.sendto(packet[:-1], client)
                                         continue
+                                    if ident == 5:
+                                        delayed_original = packet
+                                        continue
                                     if ident == 3:
                                         held = packet
                                         continue
@@ -63,6 +75,19 @@ def run(build, src, out, mode):
                                 proxy.sendto(packet, client)
                         if mode == "loss":
                             assert cli.returncode == 0 and out.read_bytes() == data
+                            stdout, stderr = cli.communicate()
+                            stats = dict(pair.split("=") for pair in stdout.split())
+                            retries = [dict(pair.split("=") for pair in line.split()[1:])
+                                       for line in stderr.splitlines() if line.startswith("READ_RETRY ")]
+                            assert {"1", "2"} <= {row["id"] for row in retries}
+                            assert all(int(row["rto_ms"]) > 0 for row in retries)
+                            winners = [dict(pair.split("=") for pair in line.split()[1:])
+                                       for line in stderr.splitlines() if line.startswith("RETRIED_DATA ")]
+                            assert {row["id"] for row in winners} == {row["id"] for row in retries}
+                            assert any(row["id"] == "5" and row["attempt"] == "0" for row in winners)
+                            assert all(int(row["attempt"]) >= 1 for row in winners if row["id"] in {"1","2"})
+                            assert int(stats["hello_retries"]) >= 1
+                            assert int(stats["retries"]) == int(stats["hello_retries"]) + len(retries)
                         return cli.returncode
                     finally:
                         if cli.poll() is None:

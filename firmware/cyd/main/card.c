@@ -1,3 +1,4 @@
+#include "kura/boards/cyd_sd.h"
 #include "card.h"
 #include "diskio_impl.h"
 #include "diskio_sdmmc.h"
@@ -13,7 +14,7 @@ static const char *tag = "cyd_sd";
 esp_err_t cyd_card_open(cyd_card *sd, int max_khz)
 {
     if (sd->bus_open) return ESP_ERR_INVALID_STATE;
-    const spi_bus_config_t bus = {.mosi_io_num=23, .miso_io_num=19, .sclk_io_num=18,
+    const spi_bus_config_t bus = {.mosi_io_num=CYD_SD_MOSI, .miso_io_num=CYD_SD_MISO, .sclk_io_num=CYD_SD_SCK,
         .quadwp_io_num=-1, .quadhd_io_num=-1, .max_transfer_sz=16384};
     esp_err_t err = spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO);
     if (err != ESP_OK) return err;
@@ -22,7 +23,7 @@ esp_err_t cyd_card_open(cyd_card *sd, int max_khz)
     host.max_freq_khz = max_khz;
     sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
     slot.host_id = SPI3_HOST;
-    slot.gpio_cs = 5;
+    slot.gpio_cs = CYD_SD_CS;
     err = sdspi_host_init();
     if (err == ESP_OK) err = sdspi_host_init_device(&slot, &sd->device);
     if (err == ESP_OK) {
@@ -97,7 +98,7 @@ esp_err_t cyd_card_close(cyd_card *sd)
     if (sd->device_open) {
         // SDSPI v6.1.1 leaves its GPIO-output reservation on software CS.
         // End that ownership after card deinit, before SDSPI sets CS to input.
-        err = gpio_reset_pin(GPIO_NUM_5);
+        err = gpio_reset_pin(CYD_SD_CS);
         if (err != ESP_OK) return err;
         err = sdspi_host_remove_device(sd->device);
         if (err != ESP_OK) return err;

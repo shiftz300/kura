@@ -1,0 +1,145 @@
+name: Build and release
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Desktop / ${{ matrix.package }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, package: linux-x64 }
+          - { runner: windows-2022, package: windows-x64 }
+          - { runner: macos-15, package: macos-arm64 }
+          - { runner: macos-15-intel, package: macos-x64 }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - run: rustup toolchain install 1.96.0 --profile minimal
+      - run: cargo +1.96.0 test --workspace --locked --all-features
+      - run: cargo +1.96.0 build --release --workspace --locked --all-features
+      - name: Exercise native binaries
+        run: |
+          target/release/kura-fetch --help
+          target/release/kura-probe "$RUNNER_TEMP" 65536
+      - name: Check POSIX protocol and embedded statistics
+        if: runner.os == 'Linux'
+        run: |
+          cmake -S . -B build
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+          python tests/fetch.py build
+          c++ -std=c++17 -O2 tests/flow_plot.cpp -o "$RUNNER_TEMP/plot"
+          "$RUNNER_TEMP/plot"
+          c++ -std=c++17 -O2 -Iports/posix -Iinclude tests/node_metrics.cpp -o "$RUNNER_TEMP/metrics"
+          "$RUNNER_TEMP/metrics"
+      - run: python tools/package_release.py ${{ matrix.package }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pack-${{ matrix.package }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  firmware:
+    name: CYD / UDP node and Rust probe
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - name: Build UDP storage node
+        run: |
+          python -m venv "$RUNNER_TEMP/pio"
+          "$RUNNER_TEMP/pio/bin/pip" install platformio==6.1.18
+          "$RUNNER_TEMP/pio/bin/pio" run -d firmware/cyd-node -e cyd_monitor
+      - uses: esp-rs/xtensa-toolchain@7e0506d8fb6bb8b1e0c7f543d97d4edebaf33d22
+        with:
+          buildtargets: esp32
+          version: '1.97.0.0'
+          override: 'false'
+      - name: Build bare-metal Rust storage probe
+        working-directory: boards/cyd
+        run: cargo +esp build --locked --release
+      - name: Create and inspect ESP32 applications
+        run: |
+          python -m venv "$RUNNER_TEMP/images"
+          "$RUNNER_TEMP/images/bin/pip" install esptool==5.7.0
+          probe=boards/cyd/target/xtensa-esp32-none-elf/release/kura-cyd
+          tool="$RUNNER_TEMP/images/bin/esptool"
+          "$tool" --chip esp32 elf2image --output "$probe.bin" "$probe"
+          "$tool" --chip esp32 image-info "$probe.bin"
+          "$tool" --chip esp32 image-info firmware/cyd-node/.pio/build/cyd_monitor/firmware.bin
+          python tools/package_release.py cyd-esp32
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pack-cyd-esp32
+          path: dist/*.zip
+          if-no-files-found: error
+
+  collect:
+    name: Verify release archives
+    needs: [desktop, firmware]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: pack-*
+          path: dist
+          merge-multiple: true
+      - run: python3 tools/package_release.py collect
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: collect
+    runs-on: ubuntu-24.04
+    concurrency: release-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: dist
+      - name: Publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        working-directory: dist
+        run: |
+          sha256sum --check SHA256SUMS
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == false ]]; then
+              mkdir existing
+              gh release download "$TAG" --dir existing
+              (cd existing && sha256sum --check SHA256SUMS)
+              cmp SHA256SUMS existing/SHA256SUMS
+              exit 0
+            fi
+          else
+            gh release create "$TAG" --verify-tag --draft --generate-notes --title "$TAG"
+          fi
+          gh release upload "$TAG" ./*.zip SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false

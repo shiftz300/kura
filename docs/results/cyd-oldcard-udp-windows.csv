@@ -1,0 +1,5 @@
+source,MiB,cache_KiB,layout,window,trial,channel,rssi_dBm,free_heap,bytes,seconds,MiB_s,Mbit_s,retries
+sd,8,4,single,4,1,11,-8,148860,8388608,43.939498,0.1821,1.5273,76
+sd,8,4,single,8,1,11,-8,148860,8388608,45.992563,0.1739,1.4591,284
+sd,8,4,single,8,2,11,-8,148860,8388608,46.714864,0.1713,1.4366,271
+sd,8,4,single,4,2,11,-8,148860,8388608,43.297103,0.1848,1.55,78

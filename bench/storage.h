@@ -16,7 +16,8 @@ int bench_io(const kura_resource *, const char *layer, unsigned char *buffer,
  * 8 KiB must be a multiple of chunk. Reports accumulated barrier time. */
 int bench_write_sync8k(const kura_resource *, const char *layer, unsigned char *,
                          size_t chunk, bench_clock);
-int bench_hot_read(const kura_resource *, const char *layer, unsigned char *, bench_clock);
+int bench_hot_read(const kura_resource *, const char *layer, unsigned char *, size_t span, bench_clock);
+bool bench_matches(const unsigned char *, uint64_t offset, size_t length);
 void bench_pattern(unsigned char *, uint64_t offset, size_t length);
 void bench_header(void);
 

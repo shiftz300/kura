@@ -1,0 +1,16 @@
+pre
+SD clock=26666666 Hz fs_type=32 sectors=15601664 sector_bytes=512 cluster_bytes=32768 cache_bytes=4096 transport=UDP
+verified_bytes=1048576 udp_elapsed_us=2234817 retries=0 internal_8bit_low_water=117224
+command errno=0
+verified_bytes=1048576 udp_elapsed_us=2245066 retries=0 internal_8bit_low_water=116208
+command errno=0
+verified_bytes=1048576 udp_elapsed_us=2229698 retries=0 internal_8bit_low_water=116208
+command errno=0
+post
+SD clock=26666666 Hz fs_type=32 sectors=15601664 sector_bytes=512 cluster_bytes=32768 cache_bytes=4096 transport=UDP
+verified_bytes=1048576 udp_elapsed_us=1236997 retries=0 internal_8bit_low_water=116112
+command errno=0
+verified_bytes=1048576 udp_elapsed_us=1238881 retries=0 internal_8bit_low_water=116104
+command errno=0
+verified_bytes=1048576 udp_elapsed_us=1229147 retries=0 internal_8bit_low_water=116104
+command errno=0

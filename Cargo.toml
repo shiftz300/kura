@@ -1,0 +1,26 @@
+[package]
+name = "kura-backend"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "backend/lib.rs"
+
+[[bin]]
+name = "kura-probe"
+path = "backend/probe.rs"
+required-features = ["probe"]
+
+[features]
+default = ["std"]
+std = []
+probe = ["std", "dep:tempfile"]
+
+[dependencies]
+tempfile = { version = "3.27", optional = true }
+
+[workspace]
+members = ["adapters/sd", "client"]
+exclude = ["boards/cyd"]
+resolver = "3"

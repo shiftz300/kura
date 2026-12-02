@@ -1,6 +1,8 @@
+#include "kura/boards/cyd_sd.h"
 #include <Arduino.h>
+#include <algorithm>
 #include "access_point.hpp"
-#include <sys/poll.h>
+#include <mbedtls/platform_util.h>
 #include <bootloader_random.h>
 #include <esp_system.h>
 #include <esp_heap_caps.h>
@@ -8,7 +10,13 @@
 #include "resource.hpp"
 #include "cyd_spi.hpp"
 #include "udp.h"
+#ifdef KURA_UDP_PROFILE
+#include "udp_profile.hpp"
+#endif
 #include "kura/window.h"
+#ifdef KURA_MONITOR
+#include "monitor.hpp"
+#endif
 
 static constexpr uint16_t port = 9042;
 static constexpr size_t fixture_size = 1024 * 1024;
@@ -27,32 +35,104 @@ alignas(4) static uint8_t io_buffer[io_size];
 alignas(4) static uint8_t packet[KURA_UDP_PACKET+1];
 static bool mounted;
 static bool high_clock;
+static bool lan_active, owns_bench_file;
+static uint8_t *large_cache;
+static kura_pages pages;
+static kura_window *page_slots;
+static constexpr char bench_path[] = "/KURALAN.BIN";
+static constexpr size_t pattern_size = 4096;
+static uint32_t lan_last_activity;
+
 
 static bool mount_baseline()
 {
-    return sd.begin(SdSpiConfig(5, DEDICATED_SPI, SD_SCK_MHZ(20), &card_spi));
+    return sd.begin(SdSpiConfig(CYD_SD_CS, DEDICATED_SPI, SD_SCK_MHZ(20), &card_spi));
 }
 
-static int service_once(int timeout_ms)
+static int service_once()
 {
-    struct pollfd p = {.fd=listener, .events=POLLIN, .revents=0};
-    int ready = poll(&p, 1, timeout_ms);
-    if (ready < 0) return errno;
-    if (!ready) return 0;
-    return kura_udp_serve_one(listener, generation, &cached, packet, sizeof(packet));
+#ifdef KURA_MONITOR
+    monitor_tick();
+    int err = kura_udp_serve_counted(listener, generation, &cached, packet, sizeof(packet), monitor_udp());
+#else
+    int err = kura_udp_serve_one(listener, generation, &cached, packet, sizeof(packet));
+#endif
+    if (lan_active && !err) lan_last_activity = millis();
+    if (err == EAGAIN || err == EWOULDBLOCK || err == ETIMEDOUT || err == EINTR) return 0;
+    return err;
+}
+
+static int open_listener()
+{
+    listener = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (listener < 0) return errno;
+    struct sockaddr_in endpoint = {};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_addr.s_addr = static_cast<uint32_t>(address);
+    endpoint.sin_port = htons(port);
+    struct timeval timeout = {.tv_sec=0, .tv_usec=10000};
+    if (setsockopt(listener, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+        bind(listener, (struct sockaddr *)&endpoint, sizeof(endpoint))) {
+        int err = errno;
+        close(listener);
+        listener = -1;
+        return err;
+    }
+    return 0;
+}
+
+static void release_cache()
+{
+    free(large_cache);
+    large_cache = nullptr;
+    free(page_slots);
+    page_slots = nullptr;
+}
+
+static int reserve_cache(size_t bytes, bool paged)
+{
+    if (bytes <= sizeof(io_buffer)) return 0;
+    large_cache = static_cast<uint8_t *>(heap_caps_malloc(bytes, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
+    if (!large_cache) return ENOMEM;
+    if (paged) {
+        page_slots = static_cast<kura_window *>(calloc(bytes/read_cache_size, sizeof(kura_window)));
+        if (!page_slots) { release_cache(); return ENOMEM; }
+    }
+    return 0;
+}
+
+static int bind_cache(size_t bytes)
+{
+#ifdef KURA_MONITOR
+    source = monitor_file(source);
+#endif
+    if (page_slots)
+        return kura_pages_bind(&pages, page_slots, bytes/read_cache_size, &source, large_cache,
+                               bytes, read_cache_size, &cached);
+    return kura_window_bind(&window, &source, large_cache ? large_cache : io_buffer, bytes, &cached);
 }
 
 static int stop_service()
 {
-    if (listener < 0) return 0;
-    int err = close(listener) == 0 ? 0 : errno;
+#ifdef KURA_UDP_PROFILE
+    profile_stop();
+#endif
+    int err = 0;
+    if (listener >= 0 && close(listener)) err = errno;
     listener = -1;
-    if (!published_file.close() && !err) err = EIO;
-    int stopped = kura_ap_stop();
+    if (published_file.isOpen() && !published_file.close() && !err) err = EIO;
+    if (owns_bench_file && !sd.remove(bench_path) && !err) err = EIO;
+    owns_bench_file = false;
+    release_cache();
+    int stopped = lan_active ? kura_sta_stop() : kura_ap_stop();
+    lan_active = false;
+#ifdef KURA_MONITOR
+    monitor_status(mounted, false, 0, port);
+#endif
     return err ? err : stopped;
 }
 
-static int start_service(const char *path, bool show_credentials)
+static int start_service(const char *path, bool show_credentials, size_t cache_size = read_cache_size)
 {
     if (!mounted) return ENODEV;
     if (listener >= 0) return EBUSY;
@@ -63,8 +143,9 @@ static int start_service(const char *path, bool show_credentials)
         return EINVAL;
     }
     source = kura_sdfat_file(published_file, published_file.fileSize(), false);
-    int err = kura_window_bind(&window, &source, io_buffer, read_cache_size, &cached);
-    if (err) { published_file.close(); return err; }
+    int err = reserve_cache(cache_size, cache_size > read_cache_size);
+    if (!err) err = bind_cache(cache_size);
+    if (err) { published_file.close(); release_cache(); return err; }
     char password[33];
     uint8_t entropy[16];
     // The storage-only board does not use ADC. Enable the ESP32 entropy source
@@ -76,20 +157,12 @@ static int start_service(const char *path, bool show_credentials)
     for (size_t i = 0; i < sizeof(entropy); ++i)
         snprintf(password + 2*i, 3, "%02x", entropy[i]);
     err = kura_ap_start(password, address);
-    if (err) { published_file.close(); return err; }
-    listener = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    struct sockaddr_in endpoint = {};
-    endpoint.sin_family = AF_INET;
-    endpoint.sin_addr.s_addr = static_cast<uint32_t>(address);
-    endpoint.sin_port = htons(port);
-    if (listener < 0 || bind(listener, (struct sockaddr *)&endpoint, sizeof(endpoint)) < 0) {
-        err = errno;
-        if (listener >= 0) close(listener);
-        listener = -1;
-        kura_ap_stop();
-        published_file.close();
-        return err;
-    }
+    if (err) { published_file.close(); release_cache(); return err; }
+    err = open_listener();
+    if (err) { stop_service(); return err; }
+#ifdef KURA_MONITOR
+    monitor_status(mounted, true, address, port);
+#endif
     if (show_credentials) {
         Serial.printf("SSID=Kura-CYD WPA2=%s IP=%s udp_port=%u file=%s\n",
                       password, address.toString().c_str(), port, path);
@@ -102,6 +175,154 @@ static uint8_t sample(size_t address)
     uint32_t x = address;
     x = (x ^ (x >> 16)) * 0x45d9f3bu;
     return (uint8_t)(x ^ (x >> 13));
+}
+
+// Both sources repeat the same 4 KiB pattern; only the SD source touches media.
+// Encode each 1 KiB block address so a repeated or displaced block cannot
+// pass the host content check even when the rest of the pattern is identical.
+static void mark_addresses(uint8_t *dst, size_t off, size_t n)
+{
+    for (size_t block=off & ~size_t(1023); block<off+n; block+=1024) {
+        for (unsigned j=0; j<4; ++j)
+            if (block+j >= off && block+j < off+n) dst[block+j-off] = block >> (8*j);
+    }
+}
+
+static int ram_read(void *, uint64_t off, void *dst, size_t n, size_t *done)
+{
+    size_t at = off % pattern_size;
+    *done = std::min(n, pattern_size-at);
+    memcpy(dst, io_buffer+at, *done);
+    mark_addresses(static_cast<uint8_t *>(dst), off, *done);
+    return 0;
+}
+
+static int prepare_lan_source(bool use_sd, size_t bytes, size_t cache_size)
+{
+    for (size_t i=0; i<sizeof(io_buffer); ++i) io_buffer[i] = sample(i % pattern_size);
+    if (!use_sd) {
+        cached = {nullptr, bytes, ram_read, nullptr, nullptr};
+        return 0;
+    }
+    if (!mounted) return ENODEV;
+    if (sd.exists(bench_path)) return EEXIST;
+    if (!published_file.open(bench_path, O_RDWR | O_CREAT | O_EXCL)) return EIO;
+    owns_bench_file = true;
+    for (size_t at=0; at<bytes; at+=sizeof(io_buffer)) {
+        mark_addresses(io_buffer, at, sizeof(io_buffer));
+        if (published_file.write(io_buffer, sizeof(io_buffer)) != sizeof(io_buffer)) return EIO;
+    }
+    if (!published_file.sync() || !published_file.close() ||
+        !published_file.open(bench_path, O_RDONLY)) return EIO;
+    if (published_file.fileSize() != bytes) return EIO;
+    source = kura_sdfat_file(published_file, bytes, false);
+#ifdef KURA_UDP_PROFILE
+    profile_wrap_reads(source, true);
+#endif
+    return bind_cache(cache_size);
+}
+
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c-'0';
+    if (c >= 'a' && c <= 'f') return c-'a'+10;
+    return -1;
+}
+
+static bool decode(char *hex, uint8_t *dst, size_t cap, size_t &size)
+{
+    size_t n = strlen(hex);
+    if (n%2 || n/2 > cap) return false;
+    size = n/2;
+    for (size_t i=0; i<size; ++i) {
+        int hi = hex_digit(hex[2*i]), lo = hex_digit(hex[2*i+1]);
+        if (hi < 0 || lo < 0) return false;
+        dst[i] = (hi<<4) | lo;
+    }
+    return true;
+}
+
+static int lan_bench(char *args)
+{
+    if (listener >= 0) return EBUSY;
+    char *context = nullptr;
+    char *mode = strtok_r(args, " ", &context);
+    char *length = strtok_r(nullptr, " ", &context);
+    char *capacity = strtok_r(nullptr, " ", &context);
+    char *first = strtok_r(nullptr, " ", &context);
+    char *second = strtok_r(nullptr, " ", &context);
+    if (!mode || !length || !capacity || !first || !second || strtok_r(nullptr, " ", &context)) return EINVAL;
+    bool use_sd = !strcmp(mode, "sd");
+    if (!use_sd && strcmp(mode, "ram")) return EINVAL;
+    if (strcmp(length, "8") && strcmp(length, "16")) return EINVAL;
+    bool paged = !strcmp(capacity, "64p");
+    if (strcmp(capacity, "4") && strcmp(capacity, "64") && !paged) return EINVAL;
+    size_t bytes = atoi(length) * 1024u * 1024u;
+    size_t cache_size = atoi(capacity) * 1024u;
+    if (use_sd) {
+        int err = reserve_cache(cache_size, paged);
+        if (err) return err;
+    }
+    uint8_t ssid[32], pass[64];
+    size_t n, m;
+    int channel = 0, rssi = 0;
+    int err = EINVAL;
+    if (decode(first, ssid, sizeof(ssid), n) && decode(second, pass, sizeof(pass), m))
+        err = kura_sta_start(ssid, n, pass, m, address, channel, rssi);
+    mbedtls_platform_zeroize(pass, sizeof(pass));
+    if (err) { release_cache(); return err; }
+    lan_active = true;
+    do { esp_fill_random(&generation, sizeof(generation)); } while (!generation);
+    err = prepare_lan_source(use_sd, bytes, cache_size);
+#ifdef KURA_UDP_PROFILE
+    if (!err) profile_wrap_reads(cached, false);
+#endif
+    if (!err) err = open_listener();
+    if (err) { stop_service(); return err; }
+    lan_last_activity = millis();
+#ifdef KURA_MONITOR
+    monitor_status(mounted, true, address, port);
+#endif
+    Serial.printf("LAN_READY ip=%s port=%u channel=%d rssi=%d source=%s bytes=%u cache=%u free_heap=%u\n",
+                  address.toString().c_str(), port, channel, rssi, mode, (unsigned)bytes,
+                  use_sd ? (unsigned)cache_size : 0,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    return 0;
+}
+
+// USB authorizes a short paced downlink to one local unicast receiver.
+// The UDP listener itself never accepts commands to start a burst.
+static int raw_burst(char *args)
+{
+    char ip[16], extra;
+    unsigned peer_port, rate;
+    if (!lan_active || listener < 0) return ENOTCONN;
+    if (sscanf(args, "%15s %u %u %c", ip, &peer_port, &rate, &extra) != 3 ||
+        peer_port < 1024 || peer_port > 65535 || !rate || rate > 32) return EINVAL;
+    struct sockaddr_in peer = {};
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(peer_port);
+    if (inet_pton(AF_INET, ip, &peer.sin_addr) != 1 ||
+        !kura_sta_local_peer(peer.sin_addr.s_addr)) return EINVAL;
+    const size_t bytes = 1024;
+    const unsigned packets = rate * 1000000ULL * 2 / (8*bytes);
+    memset(packet, 0x5a, bytes);
+    memcpy(packet, "KRB1", 4);
+    unsigned sent = 0;
+    uint32_t start = micros();
+    for (unsigned i=0; i<packets; ++i) {
+        uint32_t due = (uint64_t)i * (8*bytes) / rate;
+        int32_t wait = (int32_t)(due - (micros()-start));
+        if (wait > 0) delayMicroseconds(wait);
+        uint32_t seq = htonl(i);
+        memcpy(packet+4, &seq, sizeof(seq));
+        ssize_t n = sendto(listener, packet, bytes, 0, (struct sockaddr *)&peer, sizeof(peer));
+        if (n == (ssize_t)bytes) ++sent;
+        else if (n >= 0) return EIO;
+        else if (errno != ENOBUFS && errno != ENOMEM && errno != EAGAIN) return errno;
+    }
+    Serial.printf("BURST_DONE packets=%u sent=%u elapsed_us=%u\n", packets, sent, micros()-start);
+    return 0;
 }
 
 struct ClientTest {
@@ -126,7 +347,7 @@ static void verify_client(void *ctx)
     if (!buf && !err) err = ENOMEM;
     kura_udp peer = {};
     kura_resource remote;
-    if (!err) err = kura_udp_attach(&peer, fd, esp_random(), 4, &remote);
+    if (!err) err = kura_udp_attach(&peer, fd, esp_random(), KURA_UDP_DEFAULT_WINDOW, &remote);
     if (!err && remote.extent != fixture_size) err = EIO;
     uint32_t start = micros();
     for (size_t off = 0; !err && off < fixture_size; off += io_size) {
@@ -164,7 +385,7 @@ static int selftest()
         ClientTest test = {xTaskGetCurrentTaskHandle(), address, 0, 0, 0};
         if (xTaskCreate(verify_client, "udp-verify", 8192, &test, 2, nullptr) == pdPASS) {
             while (!ulTaskNotifyTake(pdTRUE, 0)) {
-                if (!err) err = service_once(5);
+                if (!err) err = service_once();
                 else delay(1);
             }
             if (!err) err = test.error;
@@ -183,6 +404,9 @@ void setup()
 {
     Serial.begin(115200);
     mounted = mount_baseline();
+#ifdef KURA_MONITOR
+    monitor_begin();
+#endif
 #ifdef KURA_NODE_QUALIFY_HZ
     if (mounted) {
         const char *reason = cyd_high_speed(*sd.card(), card_spi, io_buffer, sizeof(io_buffer),
@@ -199,7 +423,12 @@ void setup()
                                (unsigned long long)sd.card()->sectorCount(),
                                (unsigned long)sd.bytesPerCluster(), (unsigned)read_cache_size);
     if (!mounted) Serial.printf("mount failed code=%u data=%u\n", sd.sdErrorCode(), sd.sdErrorData());
-    Serial.println("Kura ready. Commands: serve /path, stop, selftest");
+#ifdef KURA_MONITOR
+    monitor_status(mounted, false, 0, port);
+    Serial.println("Kura ready. USB: stats | view live/details | monitor off/stats/screen | info /path | serve /path | stop");
+#else
+    Serial.println("Kura ready. Commands: serve /path, serve64 /path, stop, selftest, lanbench");
+#endif
 }
 
 void loop()
@@ -218,15 +447,40 @@ void loop()
         line[used] = 0;
         int err = EINVAL;
         if (overflow) err = ENAMETOOLONG;
-        else if (!strcmp(line, "stop")) err = stop_service();
+#ifdef KURA_MONITOR
+        else if (!strcmp(line, "stats")) { monitor_report(); err = 0; }
+        else if (!strncmp(line, "view ", 5)) err = monitor_view(line+5);
+        else if (!strncmp(line, "info /", 6)) {
+            FsFile object;
+            if (!mounted) err = ENODEV;
+            else if (!object.open(line+5, O_RDONLY)) err = ENOENT;
+            else {
+                Serial.printf("FILE {\"v\":1,\"directory\":%u,\"bytes\":%llu}\n",
+                              unsigned(object.isDir()), (unsigned long long)object.fileSize());
+                err = object.close() ? 0 : EIO;
+            }
+        }
+        else if (!strncmp(line, "monitor ", 8)) err = monitor_mode(line+8);
+#endif
+        else if (!strcmp(line, "stop")) err = listener >= 0 ? stop_service() : 0;
+#ifdef KURA_UDP_PROFILE
+        else if (!strcmp(line, "profile start") && lan_active)
+            err = profile_begin(listener, generation, cached.extent);
+        else if (!strcmp(line, "profile end") && lan_active) err = profile_report();
+#endif
+        else if (!strncmp(line, "burst ", 6)) err = raw_burst(line+6);
+        else if (!strncmp(line, "lanbench ", 9)) err = lan_bench(line+9);
         else if (!strcmp(line, "selftest")) err = selftest();
+        else if (!strncmp(line, "serve64 ", 8)) err = start_service(line+8, true, 65536);
         else if (!strncmp(line, "serve ", 6)) err = start_service(line+6, true);
         Serial.printf("command errno=%d\n", err);
+        mbedtls_platform_zeroize(line, sizeof(line));
         used = 0;
         overflow = false;
     }
     if (listener >= 0) {
-        int err = service_once(5);
+        if (lan_active && millis()-lan_last_activity > 180000) { stop_service(); return; }
+        int err = service_once();
         if (err && err != ENOBUFS && err != EAGAIN && err != EINTR) {
             Serial.printf("UDP publication failed errno=%d\n", err);
             stop_service();
@@ -237,5 +491,10 @@ void loop()
                 Serial.printf("card re-probe at 20 MHz: %s\n", mounted ? "ok" : "failed");
             }
         }
-    } else delay(1);
+    } else {
+#ifdef KURA_MONITOR
+        monitor_tick();
+#endif
+        delay(1);
+    }
 }

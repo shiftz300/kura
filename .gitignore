@@ -4,3 +4,7 @@
 /firmware/cyd/sdkconfig.old
 __pycache__/
 .pio/
+
+/target/
+
+/boards/cyd/target/

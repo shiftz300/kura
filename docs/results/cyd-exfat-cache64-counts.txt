@@ -1,0 +1,69 @@
+kura-sdxc-cyd_windows64-1
+card fs_type=64 sectors=124669952 sector_bytes=512 cluster_bytes=131072
+source=sdfat window=0 workload=0 file_reads=2048 file_bytes=1048576
+source=sdfat window=0 workload=1 file_reads=2048 file_bytes=1048576
+source=sdfat window=0 workload=2 file_reads=2048 file_bytes=1048576
+source=sdfat window=0 workload=3 file_reads=2048 file_bytes=1048576
+source=sdfat_window4k window=4096 workload=0 file_reads=257 file_bytes=1048576
+source=sdfat_window4k window=4096 workload=1 file_reads=2038 file_bytes=1115136
+source=sdfat_window4k window=4096 workload=2 file_reads=2 file_bytes=4096
+source=sdfat_window4k window=4096 workload=3 file_reads=272 file_bytes=1056256
+source=sdfat_window16k window=16384 workload=0 file_reads=65 file_bytes=1048576
+source=sdfat_window16k window=16384 workload=1 file_reads=2018 file_bytes=1604608
+source=sdfat_window16k window=16384 workload=2 file_reads=2 file_bytes=16896
+source=sdfat_window16k window=16384 workload=3 file_reads=80 file_bytes=1056256
+source=sdfat_window64k window=65536 workload=0 file_reads=17 file_bytes=1048576
+source=sdfat_window64k window=65536 workload=1 file_reads=1917 file_bytes=7939072
+source=sdfat_window64k window=65536 workload=2 file_reads=2 file_bytes=66048
+source=sdfat_window64k window=65536 workload=3 file_reads=2 file_bytes=65536
+source=sdfat_pages64k window=65536 workload=0 file_reads=257 file_bytes=1048576
+source=sdfat_pages64k window=65536 workload=1 file_reads=1942 file_bytes=1435136
+source=sdfat_pages64k window=65536 workload=2 file_reads=2 file_bytes=4096
+source=sdfat_pages64k window=65536 workload=3 file_reads=17 file_bytes=65536
+sweep=ok
+kura-sdxc-cyd_windows64-2
+card fs_type=64 sectors=124669952 sector_bytes=512 cluster_bytes=131072
+source=sdfat window=0 workload=0 file_reads=2048 file_bytes=1048576
+source=sdfat window=0 workload=1 file_reads=2048 file_bytes=1048576
+source=sdfat window=0 workload=2 file_reads=2048 file_bytes=1048576
+source=sdfat window=0 workload=3 file_reads=2048 file_bytes=1048576
+source=sdfat_window4k window=4096 workload=0 file_reads=257 file_bytes=1048576
+source=sdfat_window4k window=4096 workload=1 file_reads=2038 file_bytes=1115136
+source=sdfat_window4k window=4096 workload=2 file_reads=2 file_bytes=4096
+source=sdfat_window4k window=4096 workload=3 file_reads=272 file_bytes=1056256
+source=sdfat_window16k window=16384 workload=0 file_reads=65 file_bytes=1048576
+source=sdfat_window16k window=16384 workload=1 file_reads=2018 file_bytes=1604608
+source=sdfat_window16k window=16384 workload=2 file_reads=2 file_bytes=16896
+source=sdfat_window16k window=16384 workload=3 file_reads=80 file_bytes=1056256
+source=sdfat_window64k window=65536 workload=0 file_reads=17 file_bytes=1048576
+source=sdfat_window64k window=65536 workload=1 file_reads=1917 file_bytes=7939072
+source=sdfat_window64k window=65536 workload=2 file_reads=2 file_bytes=66048
+source=sdfat_window64k window=65536 workload=3 file_reads=2 file_bytes=65536
+source=sdfat_pages64k window=65536 workload=0 file_reads=257 file_bytes=1048576
+source=sdfat_pages64k window=65536 workload=1 file_reads=1942 file_bytes=1435136
+source=sdfat_pages64k window=65536 workload=2 file_reads=2 file_bytes=4096
+source=sdfat_pages64k window=65536 workload=3 file_reads=17 file_bytes=65536
+sweep=ok
+kura-sdxc-cyd_windows64-3
+card fs_type=64 sectors=124669952 sector_bytes=512 cluster_bytes=131072
+source=sdfat window=0 workload=0 file_reads=2048 file_bytes=1048576
+source=sdfat window=0 workload=1 file_reads=2048 file_bytes=1048576
+source=sdfat window=0 workload=2 file_reads=2048 file_bytes=1048576
+source=sdfat window=0 workload=3 file_reads=2048 file_bytes=1048576
+source=sdfat_window4k window=4096 workload=0 file_reads=257 file_bytes=1048576
+source=sdfat_window4k window=4096 workload=1 file_reads=2038 file_bytes=1115136
+source=sdfat_window4k window=4096 workload=2 file_reads=2 file_bytes=4096
+source=sdfat_window4k window=4096 workload=3 file_reads=272 file_bytes=1056256
+source=sdfat_window16k window=16384 workload=0 file_reads=65 file_bytes=1048576
+source=sdfat_window16k window=16384 workload=1 file_reads=2018 file_bytes=1604608
+source=sdfat_window16k window=16384 workload=2 file_reads=2 file_bytes=16896
+source=sdfat_window16k window=16384 workload=3 file_reads=80 file_bytes=1056256
+source=sdfat_window64k window=65536 workload=0 file_reads=17 file_bytes=1048576
+source=sdfat_window64k window=65536 workload=1 file_reads=1917 file_bytes=7939072
+source=sdfat_window64k window=65536 workload=2 file_reads=2 file_bytes=66048
+source=sdfat_window64k window=65536 workload=3 file_reads=2 file_bytes=65536
+source=sdfat_pages64k window=65536 workload=0 file_reads=257 file_bytes=1048576
+source=sdfat_pages64k window=65536 workload=1 file_reads=1942 file_bytes=1435136
+source=sdfat_pages64k window=65536 workload=2 file_reads=2 file_bytes=4096
+source=sdfat_pages64k window=65536 workload=3 file_reads=17 file_bytes=65536
+sweep=ok

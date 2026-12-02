@@ -1,4 +1,5 @@
 #pragma once
+#include "kura/boards/cyd_sd.h"
 #include <Arduino.h>
 #include <SPI.h>
 #include <SdFat.h>
@@ -52,7 +53,7 @@ static inline void cyd_full_bursts(const uint8_t *src, uint8_t *dst, size_t coun
 class CydSpi final : public SdSpiBaseClass {
     SPISettings settings;
 public:
-    void begin(SdSpiConfig) override { SPI.begin(18, 19, 23, 5); }
+    void begin(SdSpiConfig) override { SPI.begin(CYD_SD_SCK, CYD_SD_MISO, CYD_SD_MOSI, CYD_SD_CS); }
     void end() override { SPI.end(); }
     void activate() override { SPI.beginTransaction(settings); }
     void deactivate() override { SPI.endTransaction(); }

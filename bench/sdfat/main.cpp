@@ -1,3 +1,4 @@
+#include "kura/boards/cyd_sd.h"
 #include <Arduino.h>
 #include "resource.hpp"
 #include "kura/window.h"
@@ -49,7 +50,11 @@ static int test(size_t chunk, bool frequent_sync = false)
 }
 
 #ifdef KURA_READ_WINDOWS
+#ifdef KURA_LARGE_WINDOW
+alignas(4) static uint8_t cache[65536];
+#else
 alignas(4) static uint8_t cache[BENCH_MAX_CHUNK];
+#endif
 
 struct ReadCounter {
     kura_resource file;
@@ -64,6 +69,56 @@ static int counted_read(void *ctx, uint64_t off, void *dst, size_t n, size_t *do
     c.bytes += *done;
     return err;
 }
+#ifdef KURA_LONG_READS
+// Keep one file allocation and read an 8 or 16 MiB prefix from a new handle.
+// Only backend calls are timed. Validate every byte after each timed read.
+static int compare_long_reads()
+{
+    const char *path = "/KURALONG.BIN";
+    const size_t maximum = 16u*1024*1024;
+    FsFile file;
+    if (!file.open(path, O_RDWR | O_CREAT | O_EXCL)) return EIO;
+    int err = 0;
+    for (size_t off=0; !err && off<maximum; off+=sizeof(buffer)) {
+        bench_pattern(buffer, off, sizeof(buffer));
+        if (file.write(buffer, sizeof(buffer)) != sizeof(buffer)) err = EIO;
+    }
+    if (!err && !file.sync()) err = EIO;
+    if (!file.close() && !err) err = EIO;
+    for (size_t bytes : {maximum/2, maximum}) {
+        for (unsigned mode=0; !err && mode<4; ++mode) {
+            if (!file.open(path, O_RDONLY)) return EIO;
+            if (file.fileSize() != maximum) { file.close(); return EIO; }
+            kura_resource source = kura_sdfat_file(file, bytes, false), view = source;
+            kura_window slots[16];
+            kura_pages pages;
+            const char *labels[] = {"direct16k", "window4k", "window64k", "pages64k"};
+            if (mode == 1 || mode == 2)
+                err = kura_window_bind(slots, &source, cache, mode == 1 ? 4096 : 65536, &view);
+            if (mode == 3)
+                err = kura_pages_bind(&pages, slots, 16, &source, cache, sizeof(cache), 4096, &view);
+            size_t chunk = mode ? 1024 : sizeof(buffer);
+            uint64_t total = 0;
+            uint32_t first = 0, longest = 0;
+            for (size_t off=0; !err && off<bytes; off+=chunk) {
+                size_t got;
+                int64_t start = esp_timer_get_time();
+                err = kura_read_exact(&view, off, buffer, chunk, &got);
+                uint32_t elapsed = esp_timer_get_time()-start;
+                total += elapsed;
+                if (!off) first = elapsed;
+                if (elapsed > longest) longest = elapsed;
+                if (!err && !bench_matches(buffer, off, chunk)) err = EIO;
+            }
+            if (!file.close() && !err) err = EIO;
+            if (!err) Serial.printf("long_read mode=%s bytes=%u chunk=%u io_us=%llu first_us=%u max_us=%u verified=1\n",
+                                    labels[mode], (unsigned)bytes, (unsigned)chunk, total, first, longest);
+        }
+    }
+    if (!sd.remove(path) && !err) err = EIO;
+    return err;
+}
+#endif
 static int compare_windows()
 {
     FsFile file;
@@ -71,22 +126,37 @@ static int compare_windows()
     kura_resource source = kura_sdfat_file(file, BENCH_BYTES, true);
     int err = bench_io(&source, "fixture", buffer, sizeof(buffer), true, false, false, now_ns);
     if (!file.close() && !err) err = EIO;
+#ifdef KURA_LARGE_WINDOW
+    const size_t capacities[] = {0, 4096, 16384, sizeof(cache), sizeof(cache)};
+    const char *names[] = {"sdfat", "sdfat_window4k", "sdfat_window16k", "sdfat_window64k", "sdfat_pages64k"};
+    const unsigned workloads = 4;
+#else
     const size_t capacities[] = {0, 4096, sizeof(cache)};
     const char *names[] = {"sdfat", "sdfat_window4k", "sdfat_window16k"};
-    for (size_t i = 0; !err && i < 3; ++i) {
-        for (unsigned workload = 0; workload < 3; ++workload) {
+    const unsigned workloads = 3;
+#endif
+    for (size_t i = 0; !err && i < sizeof(capacities)/sizeof(*capacities); ++i) {
+        for (unsigned workload = 0; workload < workloads; ++workload) {
             if (err || !file.open(scratch, O_RDONLY)) return err ? err : EIO;
             source = kura_sdfat_file(file, file.fileSize(), false);
             ReadCounter counter = {source, 0, 0};
             kura_resource measured = {&counter, source.extent, counted_read, nullptr, nullptr};
             kura_resource view = measured;
             kura_window window;
+#ifdef KURA_LARGE_WINDOW
+            kura_window slots[16];
+            kura_pages pages;
+            if (i == 4)
+                err = kura_pages_bind(&pages, slots, 16, &measured, cache, sizeof(cache), 4096, &view);
+            else
+#endif
             if (capacities[i])
                 err = kura_window_bind(&window, &measured, cache, capacities[i], &view);
-            if (!err && workload == 2) err = bench_hot_read(&view, names[i], buffer, now_ns);
+            if (!err && workload >= 2) err = bench_hot_read(&view, names[i], buffer,
+                                                            workload == 2 ? 4096 : 65536, now_ns);
             else if (!err) err = bench_io(&view, names[i], buffer, 512, false, workload == 1, true, now_ns);
-            if (!err) Serial.printf("window=%u workload=%u file_reads=%u file_bytes=%u\n",
-                (unsigned)capacities[i], workload, counter.calls, (unsigned)counter.bytes);
+            if (!err) Serial.printf("source=%s window=%u workload=%u file_reads=%u file_bytes=%u\n",
+                names[i], (unsigned)capacities[i], workload, counter.calls, (unsigned)counter.bytes);
             if (!file.close() && !err) err = EIO;
         }
     }
@@ -111,7 +181,7 @@ void setup()
 #else
     const uint32_t requested = SD_SCK_MHZ(25);
 #endif
-    if (!sd.begin(SdSpiConfig(5, DEDICATED_SPI, requested, port_driver))) {
+    if (!sd.begin(SdSpiConfig(CYD_SD_CS, DEDICATED_SPI, requested, port_driver))) {
         Serial.printf("SdFat mount failed code=%u data=%u\n", sd.sdErrorCode(), sd.sdErrorData());
         return;
     }
@@ -134,7 +204,11 @@ void setup()
                   (unsigned long long)sd.card()->sectorCount(), (unsigned long)sd.bytesPerCluster());
     bench_header();
 #ifdef KURA_READ_WINDOWS
+#ifdef KURA_LONG_READS
+    int err = compare_long_reads();
+#else
     int err = compare_windows();
+#endif
     if (err) { Serial.printf("sweep failed errno=%d\n", err); return; }
 #else
     for (size_t chunk : {512u, 2048u, 8192u, 16384u}) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "kura/boards/cyd_sd.h"
 #include <SdFat.h>
 #include <driver/spi_master.h>
 #include <esp_heap_caps.h>
@@ -17,9 +18,9 @@ public:
     void begin(SdSpiConfig) override {
         memset(dummy, 0xff, sizeof(dummy));
         spi_bus_config_t config = {};
-        config.mosi_io_num = 23;
-        config.miso_io_num = 19;
-        config.sclk_io_num = 18;
+        config.mosi_io_num = CYD_SD_MOSI;
+        config.miso_io_num = CYD_SD_MISO;
+        config.sclk_io_num = CYD_SD_SCK;
         config.quadwp_io_num = -1;
         config.quadhd_io_num = -1;
         config.max_transfer_sz = sizeof(dummy);

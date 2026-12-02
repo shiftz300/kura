@@ -85,7 +85,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--build", type=Path, default=Path("build"))
     p.add_argument("--source", choices=["file", "memory"], default="file")
-    p.add_argument("--window", type=int, choices=range(1, 17), default=8)
+    p.add_argument("--window", type=int, choices=range(1, 17), default=6)
     p.add_argument("--rtt-ms", type=float, default=0)
     p.add_argument("--jitter-ms", type=float, default=0)
     p.add_argument("--mbps", type=float, default=0)

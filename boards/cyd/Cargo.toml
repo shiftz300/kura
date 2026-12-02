@@ -1,0 +1,23 @@
+[package]
+name = "kura-cyd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+kura-sd = { path = "../../adapters/sd" }
+kura-backend = { path = "../..", default-features = false }
+esp-hal = { version = "=1.2.3", features = ["esp32", "unstable"] }
+esp-bootloader-esp-idf = { version = "=0.6.0", features = ["esp32"] }
+esp-println = { version = "=0.18.0", default-features = false, features = ["esp32", "uart"] }
+embedded-hal = "1.0"
+embedded-hal-bus = { version = "0.3", default-features = false }
+embedded-sdmmc = { version = "0.10", default-features = false }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+panic = "abort"
+
+[dependencies.static_cell]
+version = "2.1"
