@@ -17,11 +17,13 @@ class NetworkView {
     bool wait_started_valid=false;
     static constexpr uint16_t bg=0x0000, bar=0x18c3, gray=0xad76, white=0xffff, accent=0x6e12;
     void text(const char *s,int x,int y,int f=2,uint16_t ink=white,uint16_t paper=bg) {
-        p.setTextColor(ink,paper); p.drawString(s,x,y,f);
+        p.setTextColor(ink,paper); p.drawString(s,x,y+2,f);
     }
     void button(int x,int y,int w,int h,const char *s,uint16_t ink=white) {
-        p.fillRect(x,y,w,h,bar);p.setTextColor(ink,bar);
-        p.drawCentreString(s,x+w/2,y+(h-16)/2,2);
+        if (y==208) { y=216; h=24; }
+        p.fillRect(x,y,w,h,bar);
+        p.setTextColor(ink,bar);
+        p.drawCentreString(s,x+w/2,y+(h-p.fontHeight(2))/2+1,2);
     }
     void nav(const char *left,const char *right) {
         button(0,208,158,32,left); button(160,208,160,32,right);
@@ -111,7 +113,7 @@ public:
         if(m.page==Page::Closed) return;
         const char *titles[]={"","NETWORK","SELECT NETWORK","NETWORK NAME","PASSWORD","NETWORK","CONNECTION","NETWORK","STOP SERVICE","SAVED WI-FI","FORGET WI-FI"};
         p.fillScreen(bg); p.fillRect(0,0,320,28,bar);
-        text("KURA",12,3,2,white,bar);text(titles[unsigned(m.page)],72,8,1,gray,bar);
+        text("KURA",12,5,2,white,bar);text(titles[unsigned(m.page)],72,9,1,gray,bar);
         char tmp[68];
         switch(m.page){
         case Page::Menu:

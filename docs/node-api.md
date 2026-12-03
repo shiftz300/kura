@@ -87,6 +87,6 @@ kura-fetch 192.168.4.1:9042 ./download.bin
 python3 bench/wifi_modes.py /dev/cu.usbserial-XXXX mode-switch.csv
 ```
 
-默认按 STA → AP → STA 顺序测试。`--modes sta` 可只测现有局域网，`--modes ap sta ap` 可从热点开始。串口全程保持打开。脚本在每种模式下使用 `kura-object` 上传和下载 8193 字节（`--bytes` 可调），核对 SHA-256，再通过 `kura-fetch` 下载所有权标记 `/KURAOBJ/OWNER.KUR` 并验证其内容。每轮复用本次测试新建的随机 `wifi-…` 对象，检查上一轮的对象代号；该测试对象会保留在卡上。完成每轮后检查节点已经下线且监控周期和启动计时连续。CSV 仅记录成功的传输、模式、测试键、字节数、校验值和客户端耗时，退出状态反映总体是否通过。
+默认按 STA → AP → STA 顺序测试。`--modes sta` 可只测现有局域网，`--modes ap sta ap` 可从热点开始。串口全程保持打开。脚本在每种模式下使用 `kura-object` 上传和下载 8193 字节（`--bytes` 可调），核对 SHA-256，再通过 `kura-fetch` 下载所有权标记 `/KURA/objects/OWNER.KUR` 并验证其内容。每轮复用本次测试新建的随机 `wifi-…` 对象，检查上一轮的对象代号；该测试对象会保留在卡上。完成每轮后检查节点已经下线且监控周期和启动计时连续。CSV 仅记录成功的传输、模式、测试键、字节数、校验值和客户端耗时，退出状态反映总体是否通过。
 
 STA 的 SSID 和口令在终端输入。脚本检查两种 AP 服务共用本次开机的热点口令、每轮 KOW1 使用新会话密钥。它提示测试人员连接 `Kura-CYD`、传输结束后恢复原网络，一轮 AP 验收包含两次连接。测试台可以用 `--host-hook /absolute/path/to/program` 指定自有网络控制程序。脚本以 `join` 或 `restore` 作为其唯一参数，通过标准输入传 JSON。`join` 收到 `ssid` 和 `password`，应在主机获得可达板子的路由后返回；`restore` 收到 `{}`，应恢复测试前的连接。脚本会在传输失败时同样请求恢复，未指定 hook 时所有网络切换均由操作人员完成。

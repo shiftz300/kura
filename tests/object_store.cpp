@@ -27,12 +27,13 @@ int main() {
     char tmp[]="/tmp/kura-object-test-XXXXXX";
     assert(mkdtemp(tmp));
     fs::current_path(tmp);
-    fs::create_directory("KURAOBJ");
-    std::ofstream("KURAOBJ/unrelated")<<"mine";
+    fs::create_directories("KURA/objects");
+    std::ofstream("KURA/objects/unrelated")<<"mine";
     assert(object_store_open(disk)==EEXIST);
-    assert(fs::file_size("KURAOBJ/unrelated")==4);
-    fs::rename("KURAOBJ","original");
+    assert(fs::file_size("KURA/objects/unrelated")==4);
+    fs::rename("KURA/objects","original");
     assert(object_store_open(disk)==0);
+    assert(fs::exists("KURA/objects/OWNER.KUR"));
     ObjectInfo info{};
     assert(object_stat("bad/../key",info)==EINVAL);
     assert(object_stat("X",info)==EINVAL);
@@ -88,7 +89,7 @@ int main() {
     publish("object",8,gen2,"third",info);
     const uint64_t broken=info.generation;
     object_store_close();
-    fs::resize_file("KURAOBJ/k_object.a",513);
+    fs::resize_file("KURA/objects/k_object.a",513);
     assert(object_store_open(disk)==0);
     assert(object_stat("object",info)==0 && info.generation==gen2);
     publish("object",9,gen2,"recovered",info);
@@ -99,15 +100,27 @@ int main() {
     // Keep the committed value readable and refuse to overwrite unowned data.
     publish("reserved",201,0,"safe",info);
     object_store_close();
-    std::ofstream("KURAOBJ/k_reserved.b");
+    std::ofstream("KURA/objects/k_reserved.b");
     assert(object_store_open(disk)==0);
     assert(object_stat("reserved",info)==0 && info.size==4);
     assert(object_begin("reserved",202,info.generation,0,0)==EEXIST);
-    assert(fs::file_size("KURAOBJ/k_reserved.b")==0);
-    std::ofstream("KURAOBJ/k_collision.a")<<"private, not a Kura slot";
+    assert(fs::file_size("KURA/objects/k_reserved.b")==0);
+    std::ofstream("KURA/objects/k_collision.a")<<"private, not a Kura slot";
     assert(object_begin("collision",99,0,0,0)==EEXIST);
-    assert(fs::file_size("KURAOBJ/k_collision.a")==24);
+    assert(fs::file_size("KURA/objects/k_collision.a")==24);
+    publish("fm1i-clipper",301,0,"image",info);
+    publish("fm1c-clipper",302,0,"cover",info);
+    publish("fm1p-clipper",303,0,"profile",info);
     object_store_close();
+    assert(fs::file_size("KURA/firmware/clipper/image.a")==517);
+    assert(fs::file_size("KURA/firmware/clipper/cover.a")==517);
+    assert(fs::file_size("KURA/firmware/clipper/profile.a")==519);
+    assert(object_store_open(disk)==0);
+    assert(object_stat("fm1p-clipper",info)==0 && info.size==7);
+    assert(object_stat("object",info)==0 && info.size==9);
+    publish("fm1i-x0x",304,0,"new image",info);
+    object_store_close();
+    assert(fs::exists("KURA/firmware/x0x/image.a"));
     fs::current_path(old);
     fs::remove_all(tmp);
 }

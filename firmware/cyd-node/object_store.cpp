@@ -8,8 +8,10 @@
 #include <cstring>
 
 namespace {
-constexpr char root[] = "/KURAOBJ";
-constexpr char owner_file[] = "/KURAOBJ/OWNER.KUR";
+constexpr char root[] = "/KURA";
+constexpr char object_root[] = "/KURA/objects";
+constexpr char object_owner[] = "/KURA/objects/OWNER.KUR";
+constexpr char firmware_root[] = "/KURA/firmware";
 constexpr char owner[] = "Kura managed objects v1\n";
 constexpr char magic[] = "KURAOBJ1";
 constexpr uint32_t data_at = 512, max_size = 16u << 20, timeout_ms = 60000;
@@ -51,8 +53,21 @@ bool valid(const char *key) {
     }
     return true;
 }
+const char *firmware_file(const char *key) {
+    if (strncmp(key,"fm1",3) || key[3]=='\0' || key[4]!='-' || !key[5]) return nullptr;
+    switch (key[3]) {
+        case 'i': return "image";
+        case 'c': return "cover";
+        case 'p': return "profile";
+        default: return nullptr;
+    }
+}
 void path(char (&out)[64], const char *key, int slot) {
-    snprintf(out,sizeof(out),"%s/k_%s.%c",root,key,'a'+slot);
+    if (const char *file=firmware_file(key)) {
+        snprintf(out,sizeof(out),"%s/%s/%s.%c",firmware_root,key+5,file,'a'+slot);
+    } else {
+        snprintf(out,sizeof(out),"%s/k_%s.%c",object_root,key,'a'+slot);
+    }
 }
 void put(uint8_t *p, uint64_t v, unsigned n) {
     for(unsigned i=0; i<n; ++i) { p[i] = uint8_t(v); v >>= 8; }
@@ -174,6 +189,13 @@ bool active(const char *key,uint64_t tx) {
     return writing.record.tx==tx && !strcmp(writing.key,key);
 }
 int prepare(const char *key, int slot, uint64_t new_generation) {
+    if (firmware_file(key)) {
+        char directory[64];
+        snprintf(directory,sizeof(directory),"%s/%s",firmware_root,key+5);
+        if ((!disk->exists(root) && !disk->mkdir(root,false)) ||
+            (!disk->exists(firmware_root) && !disk->mkdir(firmware_root,false)) ||
+            (!disk->exists(directory) && !disk->mkdir(directory,false))) return EIO;
+    }
     char name[64]; path(name,key,slot);
     File &f=writing.file;
     // Exclusive create protects paths that appeared after slot selection.
@@ -201,13 +223,14 @@ int prepare(const char *key, int slot, uint64_t new_generation) {
 int object_store_open(SdFs &sd) {
     if(disk) return EBUSY;
     File marker;
-    if(!sd.exists(root)) {
-        if(!sd.mkdir(root,false) || !marker.open(owner_file,O_RDWR|O_CREAT|O_EXCL) ||
+    if(!sd.exists(object_root)) {
+        if((!sd.exists(root) && !sd.mkdir(root,false)) ||
+           !sd.mkdir(object_root,false) || !marker.open(object_owner,O_RDWR|O_CREAT|O_EXCL) ||
            marker.write(owner,sizeof(owner)-1)!=sizeof(owner)-1 || !marker.sync() || !marker.close())
             return EIO;
     } else {
         char buf[sizeof(owner)-1];
-        if(!marker.open(owner_file,O_RDONLY) || !marker.isFile() || marker.fileSize()!=sizeof(buf) ||
+        if(!marker.open(object_owner,O_RDONLY) || !marker.isFile() || marker.fileSize()!=sizeof(buf) ||
            marker.read(buf,sizeof(buf))!=int(sizeof(buf)) || memcmp(buf,owner,sizeof(buf))) return EEXIST;
         if(!marker.close()) return EIO;
     }

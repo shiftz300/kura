@@ -25,7 +25,7 @@ NetworkView<TFT_eSPI> network_view(panel);
 KuraWifiState wifi{};
 TouchPoint contact{};
 
-TFT_eSprite small_number(&panel);
+TFT_eSprite small_number(&panel), file_strip(&panel);
 constexpr uint16_t wire_color(uint16_t c) { return (c << 8) | (c >> 8); }
 constexpr uint16_t wire_colors[] = {wire_color(colors[0]), wire_color(colors[1]), wire_color(colors[2]), wire_color(colors[3])};
 DisplayState state{};
@@ -33,42 +33,60 @@ FrameStats stats{};
 uint32_t gap_bins[256], smooth[4], edge_ms;
 uint64_t last_plot;
 uint64_t deadline, last_frame;
-bool details, files, files_waiting, labels_dirty, pressed, stable;
-FilePage current_files{};
+bool details, files, files_waiting, files_revealing, labels_dirty, pressed, stable;
+FilePage current_files{}, incoming_files{};
+FileAction file_action;
+uint32_t file_request_ms, file_reveal_ms;
+int file_revealed, file_indicator = -1;
 uint32_t shown_log_revision;
-constexpr int file_top = 56, file_row_height = 24;
+constexpr int screen_width = 320, content_x = 12, content_w = 296, header_center = 15;
+constexpr int footer_top = 216, footer_height = 24;
+constexpr int network_row = 38, network_plot = 48, network_scale = 85;
+constexpr int storage_row = 100, storage_plot = 110, storage_scale = 149;
+constexpr int number_height = 18;
+constexpr int log_top = 160, log_height = 42;
+constexpr int file_top = 56, file_row_height = 24, file_height = FilePage::rows * file_row_height;
+constexpr uint32_t file_reveal_duration = 130;
+enum : uint8_t { file_bg, file_ink, file_muted, file_grid, file_accent, file_selected };
+static_assert(network_plot + FlowPlot::group_height <= network_scale - 4);
+static_assert(network_scale + 4 <= storage_row - number_height / 2);
+static_assert(storage_plot + FlowPlot::group_height <= storage_scale - 4);
+static_assert(log_top + log_height <= footer_top && file_top + file_height <= footer_top);
 char endpoint[28];
 uint32_t shown[4];
 uint64_t shown_sd;
 uint32_t shown_heap;
 
-void text(const char *label, int x, int y, int font, uint16_t ink) {
-    panel.setTextColor(ink, background);
+void text(const char *label, int x, int y, int font, uint16_t ink,
+          uint8_t datum = ML_DATUM, uint16_t paper = background) {
+    panel.setTextColor(ink, paper);
+    panel.setTextDatum(datum);
     panel.drawString(label, x, y, font);
-}
-void right(const char *label, int x, int y, int font, uint16_t ink) {
-    panel.setTextColor(ink, background);
-    panel.drawRightString(label, x, y, font);
+    panel.setTextDatum(TL_DATUM);
 }
 void footer_labels(const char *left, const char *middle, const char *right) {
-    panel.fillRect(0, 208, 320, 32, rail);
-    for (int x : {106, 213}) panel.drawFastVLine(x, 214, 19, grid);
+    file_strip.fillSprite(file_selected);
+    file_strip.setTextDatum(MC_DATUM);
+    file_strip.setTextColor(file_ink, file_selected);
     const char *labels[] = {left, middle, right};
+    const int centers[] = {53, 160, 267};
+    for (int x : {106, 213}) file_strip.drawFastVLine(x, 5, 14, file_grid);
     for (unsigned i = 0; i < 3; ++i) {
         if (!labels[i]) continue;
-        panel.setTextColor(TFT_WHITE, rail);
-        panel.drawCentreString(labels[i], 53 + i * 107, 216, 2);
+        file_strip.drawString(labels[i], centers[i], footer_height / 2 + 1, 2);
     }
+    file_strip.setTextDatum(ML_DATUM);
+    file_strip.pushSprite(0, footer_top);
 }
 
 void draw_log() {
-    panel.fillRect(12, 158, 296, 44, background);
+    panel.fillRect(content_x, log_top, content_w, log_height, background);
     for (unsigned i = 0; i < IoLog::rows; ++i) {
         const auto &entry = state.logs[i];
         if (entry.operation == IoOperation::None) continue;
         char line[64];
         format_log(entry, line);
-        text(line, 12, 158 + i * 14, 1, entry.operation == IoOperation::Write ? colors[3] : colors[2]);
+        text(line, content_x, log_top + 7 + i * 14, 1, entry.operation == IoOperation::Write ? colors[3] : colors[2]);
     }
     shown_log_revision = state.log_revision;
     portENTER_CRITICAL(&stats_lock);
@@ -77,33 +95,7 @@ void draw_log() {
     portEXIT_CRITICAL(&stats_lock);
 }
 
-void draw_files() {
-    panel.fillScreen(background);
-    panel.fillRect(0, 0, 320, 28, rail);
-    panel.setTextColor(TFT_WHITE, rail);
-    panel.drawString("Files", 12, 5, 2);
-    panel.drawRightString("Back", 307, 5, 2);
-    text(current_files.path[0] ? current_files.path : "/", 12, 39, 1, muted);
-    if (files_waiting) text("Loading folder", 12, 68, 2, muted);
-    else if (current_files.status == FileStatus::NoCard) text("No card", 12, 68, 2, muted);
-    else if (current_files.status == FileStatus::Unavailable) text("Folder unavailable", 12, 68, 2, muted);
-    else if (current_files.status == FileStatus::NameTooLong) text("Path too long", 12, 68, 2, muted);
-    else if (!current_files.count) text("Empty folder", 12, 68, 2, muted);
-    else {
-        for (unsigned i = 0; i < current_files.count; ++i) {
-            const auto &entry = current_files.entries[i];
-            const int y = file_top + i * file_row_height;
-            panel.drawFastHLine(12, y, 296, grid);
-            if (entry.directory) {
-                panel.drawRect(12, y + 8, 13, 10, colors[2]);
-                panel.drawFastHLine(13, y + 6, 5, colors[2]);
-            } else panel.drawRect(14, y + 6, 8, 12, muted);
-            text(entry.name, 32, y + 8, 1, TFT_WHITE);
-            if (entry.directory) text(">", 301, y + 8, 1, colors[2]);
-        }
-    }
-    footer_labels(current_files.previous ? "Prev" : nullptr, current_files.up ? "Up" : nullptr,
-                  current_files.next ? "Next" : nullptr);
+void publish_files() {
     portENTER_CRITICAL(&stats_lock);
     drawn.view = DashboardView::Files;
     drawn.folder = current_files;
@@ -111,14 +103,115 @@ void draw_files() {
     portEXIT_CRITICAL(&stats_lock);
 }
 
+void draw_file_controls() {
+    panel.fillRect(content_x, 31, content_w, 22, background);
+    if (current_files.path[0]) text(current_files.path, content_x, 42, 1, muted);
+    file_indicator = -1;
+    footer_labels(current_files.previous ? "Prev" : nullptr, current_files.up ? "Up" : nullptr,
+                  current_files.next ? "Next" : nullptr);
+}
+
+void paint_file_row(const FilePage &page, unsigned row, bool selected = false) {
+    const uint8_t paper = selected ? file_selected : file_bg;
+    file_strip.fillSprite(paper);
+    if (page.status == FileStatus::Ready && row < page.count) {
+        const auto &entry = page.entries[row];
+        file_strip.drawFastHLine(content_x, 0, content_w, file_grid);
+        if (entry.directory) {
+            file_strip.drawRect(content_x, 8, 13, 10, file_accent);
+            file_strip.drawFastHLine(content_x + 1, 6, 5, file_accent);
+        } else file_strip.drawRect(content_x + 2, 6, 8, 12, file_muted);
+        file_strip.setTextColor(file_ink, paper);
+        file_strip.drawString(entry.name, content_x + 20, 13, 1);
+        if (entry.directory) {
+            file_strip.setTextColor(file_accent, paper);
+            file_strip.drawString(">", 301, 13, 1);
+        }
+    } else if (!row) {
+        const char *message = page.status == FileStatus::NoCard ? "No card" :
+            page.status == FileStatus::Unavailable ? "Folder unavailable" :
+            page.status == FileStatus::NameTooLong ? "Path too long" : "Empty folder";
+        file_strip.setTextColor(file_muted, paper);
+        file_strip.drawString(message, content_x, 13, 2);
+    }
+}
+
+void draw_file_range(const FilePage &page, int first, int end) {
+    panel.startWrite();
+    for (int y = first; y < end; y += file_row_height) {
+        paint_file_row(page, y / file_row_height);
+        file_strip.pushSprite(0, file_top + y);
+    }
+    panel.endWrite();
+}
+
 void request_files(FileAction action, unsigned row = 0) {
     if (action == FileAction::Open) {
         while (file_tree_page(current_files)) {}
         current_files = {};
+        panel.fillScreen(background);
+        panel.fillRect(0, 0, 320, 28, rail);
+        text("Files", content_x, header_center, 2, TFT_WHITE, ML_DATUM, rail);
+        text("Back", 307, header_center, 2, TFT_WHITE, MR_DATUM, rail);
+        draw_file_controls();
     }
+    file_action = action;
+    file_request_ms = millis();
+    files_revealing = false;
     files_waiting = file_tree_request(action, row);
-    if (!files_waiting) current_files.status = FileStatus::Unavailable;
-    draw_files();
+    if (files_waiting && action == FileAction::Enter) {
+        paint_file_row(current_files, row, true);
+        file_strip.pushSprite(0, file_top + row * file_row_height);
+    } else if (!files_waiting) {
+        current_files = {};
+        current_files.status = FileStatus::Unavailable;
+        draw_file_range(current_files, 0, file_height);
+        draw_file_controls();
+    }
+    publish_files();
+}
+
+void update_files(uint32_t ms) {
+    if (file_tree_page(incoming_files)) {
+        if (files_waiting && current_files.count && incoming_files.status == FileStatus::Ready) {
+            files_revealing = true;
+            file_revealed = 0;
+            file_reveal_ms = ms;
+        } else {
+            current_files = incoming_files;
+            files_waiting = files_revealing = false;
+            draw_file_range(current_files, 0, file_height);
+            draw_file_controls();
+            publish_files();
+        }
+    }
+    if (files_revealing) {
+        const unsigned elapsed = std::min(ms - file_reveal_ms, file_reveal_duration);
+        const unsigned remaining = file_reveal_duration - elapsed;
+        constexpr unsigned duration_squared = file_reveal_duration * file_reveal_duration;
+        const int revealed_rows = FilePage::rows * (duration_squared - remaining * remaining) / duration_squared;
+        const int extent = revealed_rows * file_row_height;
+        const bool backward = file_action == FileAction::Previous || file_action == FileAction::Up;
+        if (extent > file_revealed) {
+            draw_file_range(incoming_files, backward ? file_height - extent : file_revealed,
+                            backward ? file_height - file_revealed : extent);
+            file_revealed = extent;
+        }
+        if (extent == file_height) {
+            current_files = incoming_files;
+            files_waiting = files_revealing = false;
+            draw_file_controls();
+            publish_files();
+        }
+    } else if (files_waiting && ms - file_request_ms >= 100) {
+        const unsigned phase = (ms - file_request_ms - 100) % 800;
+        const int x = 270 + (phase < 400 ? phase : 800 - phase) / 20;
+        if (x != file_indicator) {
+            if (file_indicator >= 0) panel.fillRect(file_indicator, 51, 12, 2, background);
+            panel.fillRect(x, 51, 12, 2, colors[2]);
+            file_indicator = x;
+        }
+    }
 }
 
 void title() {
@@ -126,37 +219,41 @@ void title() {
     plot.invalidate();
     panel.setTextSize(1);
     panel.fillRect(0, 0, 320, 28, rail);
-    panel.setTextColor(TFT_WHITE, rail);
-    panel.drawString("KURA", 12, 3, 2);
-    panel.setTextColor(muted, rail);
-    panel.drawString(details ? "/  NODE" : "/  TRAFFIC", 64, 8, 1);
+    text("KURA", content_x, header_center, 2, TFT_WHITE, ML_DATUM, rail);
+    if (details) text("/  NODE", 64, header_center, 1, muted, ML_DATUM, rail);
+    else if (state.ip) {
+        const IPAddress ip(state.ip);
+        char address[16];
+        snprintf(address, sizeof(address), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+        text(address, 64, header_center, 2, TFT_WHITE, ML_DATUM, rail);
+    } else text("No IP", 64, header_center, 2, muted, ML_DATUM, rail);
     const char *status = state.online ? "SERVING" : state.mounted ? "CARD READY" : "NO CARD";
-    panel.drawRightString(status, 307, 8, 1);
+    text(status, 307, header_center, 1, muted, MR_DATUM, rail);
     if (details) {
-        text("STORAGE", 12, 40, 1, muted);
-        text("microSD", 11, 51, 4, TFT_WHITE);
-        right(state.mounted ? "Mounted" : "Unavailable", 307, 59, 2,
-              state.mounted ? colors[2] : colors[0]);
+        text("STORAGE", content_x, 45, 1, muted);
+        text("microSD", 11, 68, 4, TFT_WHITE);
+        text(state.mounted ? "Mounted" : "Unavailable", 307, 68, 2,
+             state.mounted ? colors[2] : colors[0], MR_DATUM);
         panel.drawFastHLine(12, 87, 296, grid);
-        text("UDP ENDPOINT", 12, 100, 1, muted);
-        right(state.online ? endpoint : "Idle", 307, 94, 2, TFT_WHITE);
-        text("CARD READ", 12, 139, 1, muted);
-        text("MIN FREE RAM", 12, 174, 1, muted);
+        text("UDP ENDPOINT", content_x, 105, 1, muted);
+        text(state.online ? endpoint : "Idle", 307, 105, 2, TFT_WHITE, MR_DATUM);
+        text("CARD READ", content_x, 144, 1, muted);
+        text("MIN FREE RAM", content_x, 179, 1, muted);
         footer_labels("Traffic", "Files", "Network");
         portENTER_CRITICAL(&stats_lock);
         drawn.view = DashboardView::Details;
         portEXIT_CRITICAL(&stats_lock);
     } else {
-        text("NETWORK", 12, 36, 1, muted);
-        text("RX", 71, 36, 1, colors[1]);
-        text("TX", 194, 36, 1, colors[0]);
-        right("0 - 512 KiB/s", 307, 83, 1, muted);
-        text("STORAGE", 12, 94, 1, muted);
-        text("READ", 71, 94, 1, colors[2]);
-        text("WRITE", 194, 94, 1, colors[3]);
-        text("-10 s", 12, 142, 1, muted);
-        right("0 - 2 MiB/s   Now", 307, 142, 1, muted);
-        panel.drawFastHLine(12, 151, 296, grid);
+        text("NETWORK", content_x, network_row, 1, muted);
+        text("RX", 71, network_row, 1, colors[1]);
+        text("TX", 194, network_row, 1, colors[0]);
+        text("0 - 512 KiB/s", 307, network_scale, 1, muted, MR_DATUM);
+        text("STORAGE", content_x, storage_row, 1, muted);
+        text("READ", 71, storage_row, 1, colors[2]);
+        text("WRITE", 194, storage_row, 1, colors[3]);
+        text("-10 s", content_x, storage_scale, 1, muted);
+        text("0 - 2 MiB/s   Now", 307, storage_scale, 1, muted, MR_DATUM);
+        panel.drawFastHLine(content_x, 156, content_w, grid);
         draw_log();
         footer_labels("Details", "Files", "Network");
     }
@@ -170,8 +267,8 @@ void title() {
 void number_at(TFT_eSprite &tile, int x, int y, int font, const char *value) {
     tile.fillSprite(0);
     tile.setTextColor(TFT_WHITE, TFT_BLACK);
-    tile.drawRightString(value, tile.width(), 0, font);
-    tile.pushSprite(x, y);
+    tile.drawString(value, tile.width(), number_height / 2, font);
+    tile.pushSprite(x, y - number_height / 2);
 }
 
 void draw(const NodeSample &s, uint64_t now) {
@@ -184,12 +281,12 @@ void draw(const NodeSample &s, uint64_t now) {
                 snprintf(number, sizeof(number), "%llu KiB", (unsigned long long)shown_sd);
             else
                 snprintf(number, sizeof(number), "%llu GiB", (unsigned long long)(shown_sd >> 20));
-            number_at(small_number, 220, 133, 2, number);
+            number_at(small_number, 227, 144, 2, number);
         }
         if (labels_dirty && state.min_heap/1024 != shown_heap) {
             shown_heap = state.min_heap/1024;
             snprintf(number, sizeof(number), "%u KiB", shown_heap);
-            number_at(small_number, 220, 168, 2, number);
+            number_at(small_number, 227, 179, 2, number);
         }
         labels_dirty = false;
         return;
@@ -202,7 +299,7 @@ void draw(const NodeSample &s, uint64_t now) {
             shown[k] = v;
             snprintf(number, sizeof(number), "%u KiB/s", v);
             const int x = (k==1 || k==2) ? 101 : 225;
-            const int y = k<2 ? 30 : 88;
+            const int y = k<2 ? network_row : storage_row;
             number_at(small_number, x, y, 2, number);
         }
         labels_dirty = false;
@@ -222,7 +319,8 @@ void draw(const NodeSample &s, uint64_t now) {
     last_plot = tick;
     panel.startWrite();
     plot.advance(newest, steps, wire_colors, [](int x, int y, int w, int h, uint16_t *rgb) {
-        panel.pushImage(12+x, 48+y+(y>=FlowPlot::group_height ? 26 : 0), w, h, rgb);
+        const int top = y < FlowPlot::group_height ? network_plot : storage_plot - FlowPlot::group_height;
+        panel.pushImage(content_x+x, top+y, w, h, rgb);
     }, wire_color(0x2124), steps <= 4 && now >= s.rates_at_us && now-s.rates_at_us < 500000);
     panel.endWrite();
 }
@@ -252,9 +350,9 @@ void accept(const DisplayState &next) {
     if (redraw && state.enabled) {
         IPAddress ip(state.ip);
         snprintf(endpoint, sizeof(endpoint), "%u.%u.%u.%u:%u", ip[0],ip[1],ip[2],ip[3],state.port);
-        if (files && command) request_files(FileAction::Open);
-        else if (files) draw_files();
-        else if (menu.page == NetworkMenu::Page::Closed) title();
+        if (files) {
+            if (command) request_files(FileAction::Open);
+        } else if (menu.page == NetworkMenu::Page::Closed) title();
         else network_view.render(menu,wifi);
     }
     labels_dirty = true;
@@ -347,12 +445,8 @@ void run(void *) {
             network_view.render(menu,wifi);
         const uint32_t ms=millis();
         touch(ms);
-        if (files) {
-            if (file_tree_page(current_files)) {
-                files_waiting = false;
-                draw_files();
-            }
-        } else if (menu.page==NetworkMenu::Page::Closed) draw(state.sample,now);
+        if (files) update_files(millis());
+        else if (menu.page==NetworkMenu::Page::Closed) draw(state.sample,now);
         else network_view.animate(menu.page,millis());
         ++stats.frames;
         stats.render_max_us = std::max(stats.render_max_us, (uint32_t)(esp_timer_get_time()-now));
@@ -372,13 +466,26 @@ bool dashboard_begin() {
     if (!test_taps) { vQueueDelete(inbox); inbox=nullptr; return false; }
     // Shared fixed-width value tile. Allocation happens once.
     small_number.setColorDepth(1);
-    bool tiles = small_number.createSprite(80,16);
+    const bool tiles = small_number.createSprite(80, number_height);
+    small_number.setTextDatum(MR_DATUM);
+    file_strip.setColorDepth(4);
+    const bool strip = file_strip.createSprite(screen_width, file_row_height);
+    if (strip) {
+        file_strip.setPaletteColor(file_bg, background);
+        file_strip.setPaletteColor(file_ink, TFT_WHITE);
+        file_strip.setPaletteColor(file_muted, muted);
+        file_strip.setPaletteColor(file_grid, grid);
+        file_strip.setPaletteColor(file_accent, colors[2]);
+        file_strip.setPaletteColor(file_selected, rail);
+        file_strip.setTextDatum(ML_DATUM);
+    }
     // Arduino runs the storage/service task on core 1. Radio tasks on core 0
     // can preempt this priority-1 display task, including during SPI transfers.
-    if (tiles) file_tree_begin();
-    if (tiles && xTaskCreatePinnedToCore(run,"kura-lcd",4096,nullptr,1,nullptr,0) == pdPASS) return true;
+    if (tiles && strip && file_tree_begin() &&
+        xTaskCreatePinnedToCore(run,"kura-lcd",4096,nullptr,1,nullptr,0) == pdPASS) return true;
     vQueueDelete(test_taps); test_taps=nullptr;
     small_number.deleteSprite();
+    file_strip.deleteSprite();
     vQueueDelete(inbox);
     inbox = nullptr;
     return false;

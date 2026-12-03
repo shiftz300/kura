@@ -12,6 +12,8 @@ FsFile directory;
 char current[768] = "/";
 FilePage page{};
 uint64_t offsets[FilePage::rows], next_offset;
+constexpr unsigned recent_pages = 16;
+struct PageMark { uint32_t number; uint64_t offset; } page_marks[recent_pages];
 uint32_t page_number, to_skip, current_request;
 bool active, scanning;
 
@@ -40,6 +42,7 @@ void open(SdFs &sd, bool mounted) {
     close();
     page = {};
     page_number = to_skip = 0;
+    memset(page_marks, 0, sizeof(page_marks));
     if (!mounted) publish(FileStatus::NoCard);
     else if (!directory.open(&sd, current, O_RDONLY) || !directory.isDir()) {
         close();
@@ -142,7 +145,10 @@ void file_tree_poll(SdFs &sd, bool mounted) {
         current_request = request.id;
         if (request.action == FileAction::Open) {
             active = true;
-            strcpy(current, "/");
+            FsFile kura;
+            const bool managed = mounted && kura.open(&sd, "/KURA", O_RDONLY) && kura.isDir();
+            if (kura.isOpen()) kura.close();
+            strcpy(current, managed ? "/KURA" : "/");
             open(sd, mounted);
         } else if (request.action == FileAction::Close) {
             active = false;
@@ -160,8 +166,19 @@ void file_tree_poll(SdFs &sd, bool mounted) {
             case FileAction::Enter: enter(sd, request.row); break;
             case FileAction::Previous:
                 if (page_number) {
-                    directory.rewind();
-                    to_skip = --page_number * FilePage::rows;
+                    const uint32_t before = page_number - 1;
+                    const auto &mark = page_marks[before % recent_pages];
+                    if (before && mark.number == before) {
+                        if (!directory.seekSet(mark.offset)) {
+                            publish(FileStatus::Unavailable);
+                            break;
+                        }
+                        to_skip = 0;
+                    } else {
+                        directory.rewind();
+                        to_skip = before * FilePage::rows;
+                    }
+                    page_number = before;
                     page = {};
                     scanning = true;
                 }
@@ -169,6 +186,7 @@ void file_tree_poll(SdFs &sd, bool mounted) {
             case FileAction::Next:
                 if (page.next && directory.seekSet(next_offset)) {
                     ++page_number;
+                    page_marks[page_number % recent_pages] = {page_number, next_offset};
                     page = {};
                     scanning = true;
                 } else publish(FileStatus::Unavailable);
