@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <algorithm>
 #include "access_point.hpp"
+#include "wifi_settings.hpp"
 #include <mbedtls/platform_util.h>
 #include <bootloader_random.h>
 #include <esp_system.h>
@@ -177,12 +178,6 @@ static int stop_service()
     return err ? err : stopped;
 }
 
-struct StationCredentials {
-    uint8_t ssid[32]{}, pass[64]{};
-    size_t ssid_len = 0, pass_len = 0;
-    ~StationCredentials() { mbedtls_platform_zeroize(pass, sizeof(pass)); }
-};
-
 // Called on the service core while the hardware entropy source is enabled.
 // A host can reconnect to the same SSID after switching between KUD1 and KOW1.
 static const char *boot_ap_password()
@@ -347,7 +342,7 @@ static int serve_lan(char *args, size_t cache_size)
 }
 
 #ifdef KURA_MONITOR
-static int start_objects(const StationCredentials *station)
+static int start_objects(const StationCredentials *station, bool remember = false)
 {
     if (listener >= 0) return EBUSY;
     if (!mounted) return ENODEV;
@@ -366,6 +361,7 @@ static int start_objects(const StationCredentials *station)
         object_active = true;
         err = open_listener();
         if (!err) {
+            int settings_error = remember ? wifi_settings_save(*station) : 0;
             if (!station) Serial.printf("SSID=Kura-CYD WPA2=%s\n", wifi_key);
             Serial.printf("OBJECT_READY ip=%s port=%u max_bytes=16777216 key=", address.toString().c_str(),port);
             for (uint8_t byte : object_secret) Serial.printf("%02x", byte);
@@ -373,11 +369,31 @@ static int start_objects(const StationCredentials *station)
             monitor_status(mounted,true,address,port);
             kura_ui_online(lan_active, station ? station->ssid : nullptr, station ? station->ssid_len : 0,
                            station ? nullptr : wifi_key,object_secret,address,port);
+            if (remember) {
+                kura_ui_saved(station->ssid, station->ssid_len, settings_error);
+                Serial.printf("WIFI_SETTINGS errno=%d\n", settings_error);
+            }
         } else stop_service();
     } else {
         object_store_close();
         mbedtls_platform_zeroize(object_secret,sizeof(object_secret));
     }
+    return err;
+}
+
+static int objects_saved()
+{
+    if (listener >= 0) return EBUSY;
+    StationCredentials station;
+    int err = wifi_settings_load(station);
+    return err ? err : start_objects(&station);
+}
+
+static int forget_wifi()
+{
+    if (listener >= 0) return EBUSY;
+    int err = wifi_settings_forget();
+    if (!err) kura_ui_saved(nullptr, 0);
     return err;
 }
 #endif
@@ -551,6 +567,7 @@ static void print_help()
 #ifdef KURA_MONITOR
     Serial.println("KOW1  AP: objects");
     Serial.println("KOW1 STA: objects-lan SSID_HEX PASSWORD_HEX");
+    Serial.println("Saved Wi-Fi: objects-lan-save SSID_HEX PASSWORD_HEX | objects-saved | wifi-forget");
     Serial.println("USB: stats | view live/details | tap X Y | monitor off/stats/screen | info /path");
 #endif
     Serial.println("Control: stop | help. Diagnostics: selftest | lanbench");
@@ -581,6 +598,12 @@ void setup()
     if (!mounted) Serial.printf("mount failed code=%u data=%u\n", sd.sdErrorCode(), sd.sdErrorData());
 #ifdef KURA_MONITOR
     monitor_status(mounted, false, 0, port);
+    {
+        StationCredentials saved;
+        int err = wifi_settings_load(saved);
+        if (!err) kura_ui_saved(saved.ssid,saved.ssid_len);
+        else if (err != ENOENT) Serial.printf("Wi-Fi settings unavailable errno=%d\n",err);
+    }
 #endif
     Serial.println("Kura ready. Type help for AP and STA commands.");
     print_help();
@@ -606,7 +629,15 @@ static void handle_network_touch()
         memcpy(station.ssid, request.ssid, station.ssid_len);
         memcpy(station.pass, request.password, station.pass_len);
         mbedtls_platform_zeroize(request.password, sizeof(request.password));
-        err = start_objects(&station);
+        err = start_objects(&station,request.remember);
+        break;
+    }
+    case KuraAction::Reconnect:
+        err = objects_saved();
+        break;
+    case KuraAction::Forget: {
+        err = forget_wifi();
+        if (!err) kura_ui_idle();
         break;
     }
     case KuraAction::Hotspot:
@@ -649,6 +680,13 @@ void loop()
         else if (!strcmp(line, "help")) { print_help(); err = 0; }
 #ifdef KURA_MONITOR
         else if (!strcmp(line, "objects")) err = start_objects(nullptr);
+        else if (!strcmp(line, "objects-saved")) err = objects_saved();
+        else if (!strcmp(line, "wifi-forget")) err = forget_wifi();
+        else if (!strncmp(line, "objects-lan-save ", 17)) {
+            StationCredentials station;
+            err = parse_station(line+17,station);
+            if (!err) err = start_objects(&station,true);
+        }
         else if (!strncmp(line, "objects-lan ", 12)) {
             StationCredentials station;
             err = parse_station(line+12,station);

@@ -10,6 +10,8 @@
 | `serve64 /folder/name.bin` | 使用 64 KiB 分页读缓存发布一个文件。 |
 | `serve-lan SSID_HEX PASSWORD_HEX /path` / `serve64-lan SSID_HEX PASSWORD_HEX /path` | 加入现有网络并发布指定文件，分别使用 4 KiB 或 64 KiB 读缓存。路径始于斜杠，可含空格。 |
 | `objects` / `objects-lan SSID_HEX PASSWORD_HEX` | 启动 AP 或加入现有网络，开放同一组 KOW1 对象读写操作。 |
+| `objects-lan-save SSID_HEX PASSWORD_HEX` | 启动 STA 对象服务并保存该网络。另返回 `WIFI_SETTINGS errno=N` 报告保存结果，连接状态由命令最后的应答报告。 |
+| `objects-saved` / `wifi-forget` | 使用 LittleFS 中保存的网络启动 KOW1，或在服务空闲时删除已保存的网络。 |
 | `stop` | 关闭当前服务、取消未提交的上传并停止无线电。已提交的对象保留在卡上，可在同一次开机中改用另一种网络模式。 |
 | `stats` | 返回 `NODE`、一个空格以及一行 JSON。 |
 | `monitor off` / `monitor stats` / `monitor screen` | 开始一个新统计周期，依次对应关闭采集、只采集、采集并显示。 |

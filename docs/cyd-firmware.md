@@ -29,7 +29,15 @@ esptool --chip esp32 --port PORT -b 460800 write-flash 0x10000 kura-cyd-node.bin
 ![CYD 无线管理](images/cyd-network.png)
 ![CYD 触摸键盘](images/cyd-keyboard.png)
 
+### 保存 Wi-Fi 和输入网络名
+
+屏幕键盘覆盖英文字母、数字、标点和空格。用 **Shift** 切换大小写，用 **123** 和 **More** 切换数字与符号。密码默认遮挡。在扫描列表选中网络时，设备直接使用扫描到的 SSID 字节。内置字库把无法显示的字符画成问号，并显示列表行号。隐藏的中文 SSID，或需要输入法的密码，可以在电脑终端输入或粘贴，再由 USB 工具提交。
+
+密码页默认开启 **Remember**。成功接入并启动对象服务后，节点把一个 STA 网络保存在内部 Flash 的 LittleFS。以后开机可点 **Network → Saved Wi-Fi → Reconnect**。开机先停在空闲页，用户主动重连后才开放 UDP。可关闭 **Remember** 做一次性连接，也可用 **Saved Wi-Fi → Forget** 删除保存的网络。热点口令按开机生成。设备未启用 Flash 加密时，读取 Flash 的人员也能读取保存的 Wi-Fi 凭据。
+
 ## 从 USB 选择无线连接方式
+
+STA 对象服务可加 `--remember` 保存设置，或加 `--saved` 用之前保存的网络连接，直接跳过 SSID 和密码输入。
 
 在电脑上安装 Python 3 与 pyserial（`python3 -m pip install pyserial`）。关闭占用板卡的串口监视器，在解压后的目录里运行下面一条命令。源码 checkout 将 `kura_wifi.py` 替换为 `tools/kura_wifi.py`。Linux、macOS 的端口示例为 `/dev/ttyUSB0`、`/dev/cu.usbserial-1340`，Windows 示例为 `COM3`，Windows 的 Python 命令也可写作 `py -3`。
 

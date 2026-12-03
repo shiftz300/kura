@@ -28,7 +28,10 @@ class NetworkView {
     }
     static void clean(const char *s,char *out,size_t size) {
         size_t n=0;
-        while (n+1<size && *s) { unsigned char c=*s++; out[n++]=c>=32 && c<=126 ? c : '?'; }
+        while (n+1<size && *s) {
+            unsigned char c=*s++;
+            if ((c & 0xc0) != 0x80) out[n++]=c>=32 && c<=126 ? c : '?';
+        }
         out[n]=0;
     }
 public:
@@ -48,6 +51,10 @@ public:
         else {
             char info[50];std::snprintf(info,sizeof(info),"%u / %u",(unsigned)n,password?64:32);
             text(info,12,64,1,gray);
+        }
+        if(password) {
+            p.fillRect(226,61,87,15,bar);
+            text(m.remember?"Remember: on":"Remember: off",229,64,1,m.remember?accent:gray,bar);
         }
     }
     void pressed_key(int x,int y,uint32_t ms) {
@@ -102,36 +109,44 @@ public:
         flash={};
         previous_bar=-1; wait_started_valid=false;
         if(m.page==Page::Closed) return;
-        const char *titles[]={"","NETWORK","SELECT NETWORK","NETWORK NAME","PASSWORD","NETWORK","CONNECTION","NETWORK","STOP SERVICE"};
+        const char *titles[]={"","NETWORK","SELECT NETWORK","NETWORK NAME","PASSWORD","NETWORK","CONNECTION","NETWORK","STOP SERVICE","SAVED WI-FI","FORGET WI-FI"};
         p.fillScreen(bg); p.fillRect(0,0,320,28,bar);
         text("KURA",12,3,2,white,bar);text(titles[unsigned(m.page)],72,8,1,gray,bar);
         char tmp[68];
         switch(m.page){
         case Page::Menu:
             button(12,58,296,48,"Join Wi-Fi");button(12,116,296,48,"Start hotspot");
+            if(s.saved_ssid[0]) button(12,170,296,34,"Saved Wi-Fi");
             button(0,208,320,32,"Back");break;
         case Page::List: {
             const unsigned count=std::min<unsigned>(s.networks.count,8);
             if(!count)text("No networks found",12,76);
             for(unsigned i=m.start;i<count && i<m.start+4;++i){
-                clean(s.networks.ssid[i],tmp,33);button(12,46+36*(i-m.start),296,32,tmp);
+                clean(s.networks.ssid[i],tmp,33);
+                if (strchr(tmp,'?')) {
+                    char indexed[40];
+                    std::snprintf(indexed,sizeof(indexed),"%u. %.32s",i+1,tmp);
+                    button(12,46+36*(i-m.start),296,32,indexed);
+                } else button(12,46+36*(i-m.start),296,32,tmp);
             }
             button(0,208,92,32,"Back");button(95,208,117,32,"Enter SSID");
             button(215,208,105,32,count>4?(m.start?"Previous":"More"):"Rescan");break;}
-        case Page::Ssid: case Page::Password:
+        case Page::Ssid: case Page::Password: {
             field(m);
             for(int r=0;r<3;++r){
                 auto *keys=m.row(r);
                 for(int c=0;keys[c];++c){char key[]={keys[c],0};button(1+32*c,78+32*r,30,30,key);}
             }
-            button(1,175,61,30,m.layout>=2?"More":"Shift");button(65,175,61,30,m.layout>=2?"ABC":"123");
+            const char *modifier[]={"Shift","abc","More","123"};
+            button(1,175,61,30,modifier[m.layout]);button(65,175,61,30,m.layout>=2?"ABC":"123");
             button(129,175,96,30,"Space");button(229,175,90,30,"Delete");
-            nav("Back",m.page==Page::Ssid?"Next":"Connect");break;
+            nav("Back",m.page==Page::Ssid?"Next":"Connect");break;}
         case Page::Wait: {
             const char *verb="Scanning networks...";
-            if(m.pending==KuraAction::Join)verb="Joining Wi-Fi...";
+            if(m.pending==KuraAction::Join || m.pending==KuraAction::Reconnect)verb="Joining Wi-Fi...";
             else if(m.pending==KuraAction::Hotspot)verb="Starting hotspot...";
             else if(m.pending==KuraAction::Stop)verb="Stopping service...";
+            else if(m.pending==KuraAction::Forget)verb="Forgetting Wi-Fi...";
             text(verb,12,83,4);button(0,208,158,32,"Back");break;}
         case Page::Error:
             text("Unable to continue",12,58,4);
@@ -141,6 +156,14 @@ public:
         case Page::ConfirmStop:
             text("Stop service?",12,54,4);text("Connected clients will disconnect.",12,102,2,gray);
             nav("Cancel","Stop");break;
+        case Page::Saved:
+            clean(s.saved_ssid,tmp,33);
+            text("SAVED NETWORK",12,47,1,gray);text(tmp,12,65,2);
+            button(12,116,296,48,"Reconnect");nav("Back","Forget");break;
+        case Page::ConfirmForget:
+            text("Forget saved Wi-Fi?",12,54,4);
+            text("You will need to enter its password again.",12,102,2,gray);
+            nav("Cancel","Forget");break;
         case Page::Online: {
             const uint8_t *ip=reinterpret_cast<const uint8_t*>(&s.ip);
             clean(s.ssid,tmp,33);
@@ -160,6 +183,7 @@ public:
                 }
                 button(12,174,296,24,"Hide credentials");
             } else if(s.object_key[0] || s.ap_password[0]) button(12,111,296,42,"Show credentials");
+            if (!m.reveal && s.save_error) text("Could not save Wi-Fi",12,179,2,gray);
             nav("Back","Stop service");break;}
         case Page::Closed: break;
         }

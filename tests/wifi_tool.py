@@ -73,6 +73,20 @@ class WifiToolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "interactive terminal"):
                 wifi.hidden_password()
 
+    def test_saved_settings_preserve_utf8_and_warn_on_persistence_failure(self):
+        ssid = "家庭 Wi-Fi"
+        command = wifi.start_request("sta", ssid=ssid, password="eight keys", remember=True)
+        self.assertEqual(command, b"objects-lan-save " + ssid.encode().hex().encode() +
+                         b" " + b"eight keys".hex().encode() + b"\n")
+        self.assertEqual(wifi.start_request("sta", saved=True), b"objects-saved\n")
+        for mode, path in [("ap", None), ("sta", "/file")]:
+            with self.assertRaises(ValueError):
+                wifi.start_request(mode, path, saved=True)
+        uart = Serial([(b"stats\n", STATS), (command, [OBJECT, b"WIFI_SETTINGS errno=5\n", OK])])
+        with patch.object(sys, "stderr") as stderr:
+            self.assertEqual(wifi.start_service(uart, command, "sta", False)[0], "192.168.4.1:9042")
+            stderr.write.assert_any_call("Connected, but could not save Wi-Fi settings (errno=5).")
+
     def test_rejects_injection_oversized_fields_and_missing_ack(self):
         for path in ("relative", "/a\nb", "/a\0b", "/" + "汉"*85):
             with self.assertRaises(ValueError):

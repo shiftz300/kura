@@ -10,10 +10,15 @@ import time
 import warnings
 
 
-def start_request(mode, path=None, ssid="", password=""):
+def start_request(mode, path=None, ssid="", password="", *, remember=False, saved=False):
+    if remember or saved:
+        if mode != "sta" or path is not None or (remember and saved):
+            raise ValueError("--remember and --saved are for STA object service")
+        if saved:
+            return b"objects-saved\n"
     parts = [b"serve" if path is not None else b"objects"]
     if mode == "sta":
-        parts[0] += b"-lan"
+        parts[0] += b"-lan-save" if remember else b"-lan"
         name, secret = ssid.encode("utf-8"), password.encode("utf-8")
         if not 1 <= len(name) <= 32:
             raise ValueError("SSID must be 1–32 UTF-8 bytes")
@@ -150,6 +155,12 @@ def start_service(uart, request, mode, file_mode, stop_first=False, timeout=60):
                 if not re.fullmatch(rb"[0-9a-fA-F]{64}", key):
                     raise ValueError("board omitted the object session key")
                 object_key = key.decode("ascii")
+        elif line.startswith(b"WIFI_SETTINGS errno="):
+            code = int(line.split(b"=", 1)[1])
+            if code:
+                print(f"Connected, but could not save Wi-Fi settings (errno={code}).", file=sys.stderr)
+            else:
+                print("Wi-Fi settings saved.", file=sys.stderr)
         elif check_status(line):
             if not endpoint or (not file_mode and not object_key) or (mode == "ap" and not ap_password):
                 raise RuntimeError("board acknowledged the command without complete connection details")
@@ -162,17 +173,25 @@ def main():
     parser.add_argument("--mode", choices=("sta", "ap"), required=True,
                         help="sta joins your current 2.4 GHz WLAN; ap creates the Kura-CYD access point")
     parser.add_argument("--file", metavar="/PATH", help="publish one existing SD file instead of the object store")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--remember", action="store_true", help="save this STA network to CYD after a successful connection")
+    profiles.add_argument("--saved", action="store_true", help="start the STA object service using the saved network")
     parser.add_argument("--stop-first", action="store_true",
                         help="stop the active service before switching; disconnects its clients and expires its key")
     args = parser.parse_args()
+    if (args.remember or args.saved) and (args.mode != "sta" or args.file is not None):
+        parser.error("--remember and --saved are for STA object service")
 
     try:
         import serial
     except ImportError:
         parser.exit(1, "Install pyserial with python -m pip install pyserial\n")
     try:
-        if args.mode == "sta":
-            req = start_request("sta", args.file, input("2.4 GHz Wi-Fi SSID: "), hidden_password())
+        if args.saved:
+            req = start_request("sta", saved=True)
+        elif args.mode == "sta":
+            req = start_request("sta", args.file, input("2.4 GHz Wi-Fi SSID: "), hidden_password(),
+                                remember=args.remember)
         else:
             req = start_request("ap", args.file)
         options = {"exclusive": True} if os.name == "posix" else {}

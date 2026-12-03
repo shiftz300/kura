@@ -5,12 +5,12 @@
 // Pure touch hit-testing and navigation; owns only the in-progress local edit.
 class NetworkMenu {
 public:
-    enum class Page : uint8_t { Closed, Menu, List, Ssid, Password, Wait, Online, Error, ConfirmStop };
+    enum class Page : uint8_t { Closed, Menu, List, Ssid, Password, Wait, Online, Error, ConfirmStop, Saved, ConfirmForget };
     enum class Paint { None, Field, All };
     Page page = Page::Closed;
     KuraAction pending = KuraAction::Scan;
     unsigned start = 0, layout = 0;
-    bool reveal = false;
+    bool reveal = false, remember = true;
     char ssid[33]{}, pass[65]{};
     const char *hint = "";
 
@@ -20,7 +20,7 @@ public:
     }
     void close() { clear_edit(); page = Page::Closed; }
     const char *name() const {
-        const char *names[] = {"traffic","network","networks","ssid","password","working","connection","network-error","stop"};
+        const char *names[] = {"traffic","network","networks","ssid","password","working","connection","network-error","stop","saved","forget"};
         return names[static_cast<unsigned>(page)];
     }
     const char *row(unsigned index) const {
@@ -37,13 +37,13 @@ public:
         if (page==Page::Closed) return Paint::None;
         if (page==Page::Wait) {
             if (s.phase==KuraPhase::Failed) { page=Page::Error; hint="Network operation failed"; return Paint::All; }
-            if (s.phase==KuraPhase::Online && (pending==KuraAction::Join || pending==KuraAction::Hotspot)) {
+            if (s.phase==KuraPhase::Online && (pending==KuraAction::Join || pending==KuraAction::Hotspot || pending==KuraAction::Reconnect)) {
                 clear_edit(); page=Page::Online; return Paint::All;
             }
             if (s.phase==KuraPhase::Idle && pending==KuraAction::Scan) {
                 page=Page::List; start=0; return Paint::All;
             }
-            if (s.phase==KuraPhase::Idle && pending==KuraAction::Stop) {
+            if (s.phase==KuraPhase::Idle && (pending==KuraAction::Stop || pending==KuraAction::Forget)) {
                 page=Page::Menu; return Paint::All;
             }
         } else if (s.phase==KuraPhase::Online && page!=Page::Online && page!=Page::ConfirmStop) {
@@ -51,7 +51,7 @@ public:
         } else if (s.phase!=KuraPhase::Online && (page==Page::Online || page==Page::ConfirmStop)) {
             enter(s); return Paint::All;
         }
-        return Paint::None;
+        return (page==Page::Menu || page==Page::Saved || page==Page::Online) ? Paint::All : Paint::None;
     }
     Paint tap(int x,int y,const KuraWifiState &s) {
         if (x<0 || x>=320 || y<0 || y>=240) return Paint::None;
@@ -60,6 +60,7 @@ public:
             if (y>=208) close();
             else if (y>=58 && y<106) return request(KuraAction::Scan);
             else if (y>=116 && y<164) return request(KuraAction::Hotspot);
+            else if (y>=170 && y<204 && s.saved_ssid[0]) page=Page::Saved;
             else return Paint::None;
             break;
         case Page::List:
@@ -80,7 +81,9 @@ public:
                 else if (page==Page::Ssid && ssid[0]) { page=Page::Password; layout=0; hint=""; }
                 else if (page==Page::Password && std::strlen(pass)>=8) return request(KuraAction::Join);
                 else { hint=page==Page::Ssid ? "Enter a network name" : "Use 8-63 chars or 64 hex digits"; return Paint::Field; }
-            } else if (page==Page::Password && y>=32 && y<72 && x>=250) {
+            } else if (page==Page::Password && y>=61 && y<77 && x>=226) {
+                remember=!remember; return Paint::Field;
+            } else if (page==Page::Password && y>=32 && y<61 && x>=250) {
                 reveal=!reveal; return Paint::Field;
             } else if (y>=78 && y<174) {
                 unsigned column=x/32;
@@ -109,6 +112,17 @@ public:
             if (x<160) page=Page::Online;
             else return request(KuraAction::Stop);
             break;
+        case Page::Saved:
+            if (y>=208 && x<160) page=Page::Menu;
+            else if (s.saved_ssid[0] && y>=208) page=Page::ConfirmForget;
+            else if (s.saved_ssid[0] && y>=116 && y<164) return request(KuraAction::Reconnect);
+            else return Paint::None;
+            break;
+        case Page::ConfirmForget:
+            if (y<208) return Paint::None;
+            if (x<160) page=Page::Saved;
+            else return request(KuraAction::Forget);
+            break;
         case Page::Wait:
             if (y>=208 && x<160) close();
             else return Paint::None;
@@ -126,7 +140,7 @@ public:
 private:
     void clear_edit() {
         std::memset(ssid,0,sizeof(ssid)); std::memset(pass,0,sizeof(pass));
-        reveal=false; layout=0; hint="";
+        reveal=false; remember=true; layout=0; hint="";
     }
     Paint append(char c) {
         char *buf=page==Page::Password ? pass : ssid;
@@ -140,7 +154,8 @@ private:
         if (a==KuraAction::Join && std::strlen(pass)==64 && std::strspn(pass,"0123456789abcdefABCDEF")!=64) {
             hint="64-character key must be hexadecimal"; return Paint::Field;
         }
-        if (!kura_ui_submit(a, a==KuraAction::Join ? ssid : nullptr, a==KuraAction::Join ? pass : nullptr)) {
+        if (!kura_ui_submit(a, a==KuraAction::Join ? ssid : nullptr, a==KuraAction::Join ? pass : nullptr,
+                            a==KuraAction::Join && remember)) {
             hint="Another operation is busy"; page=Page::Error; return Paint::All;
         }
         page=Page::Wait; hint="";

@@ -5,6 +5,7 @@
 
 namespace {
 bool accept=true;
+bool remember;
 KuraAction last{};
 std::string name, password;
 
@@ -56,8 +57,8 @@ void check_animation() {
     assert(canvas.outlines==outlines);
 }
 }
-bool kura_ui_submit(KuraAction action,const char *ssid,const char *pass) {
-    last=action; name=ssid?ssid:""; password=pass?pass:""; return accept;
+bool kura_ui_submit(KuraAction action,const char *ssid,const char *pass,bool save) {
+    last=action; name=ssid?ssid:""; password=pass?pass:""; remember=save; return accept;
 }
 int main() {
     check_animation();
@@ -86,7 +87,7 @@ int main() {
     assert(!m.reveal); touch(270,45); assert(m.reveal);
     type("secret"); touch(100,190); type("12");
     touch(240,224);assert(m.page==Page::Wait && last==KuraAction::Join && name=="network" && password=="secret12");
-    assert(!m.reveal);
+    assert(!m.reveal && remember);
     s.phase=KuraPhase::Failed;m.changed(s);assert(m.page==Page::Error);
     touch(240,224);assert(m.page==Page::Password && std::string(m.pass)=="secret12");
     touch(240,224); s.phase=KuraPhase::Online;m.changed(s);
@@ -102,7 +103,19 @@ int main() {
     type("hidden");touch(240,224);assert(m.page==Page::Password);
     touch(240,224);assert(m.page==Page::Password && *m.hint);
     type("abcd");touch(32,190);type("EFGH");touch(96,190);type("123!");
+    touch(269,69);
     touch(270,190);touch(175,190);touch(235,224);
-    assert(m.page==Page::Wait && name=="hidden" && password=="abcdEFGH123 ");
+    assert(m.page==Page::Wait && name=="hidden" && password=="abcdEFGH123 " && !remember);
+    m.close();
+    std::strcpy(s.saved_ssid,"network");
+    m.enter(s);touch(149,188);assert(m.page==Page::Saved);
+    touch(149,138);assert(m.page==Page::Wait && last==KuraAction::Reconnect && password.empty());
+    s.phase=KuraPhase::Online;m.changed(s);assert(m.page==Page::Online);
+    s.phase=KuraPhase::Idle;m.changed(s);touch(149,188);
+    touch(240,224);assert(m.page==Page::ConfirmForget);
+    touch(40,224);assert(m.page==Page::Saved);
+    touch(240,224);touch(240,224);assert(m.page==Page::Wait && last==KuraAction::Forget);
+    s.saved_ssid[0]=0;
+    m.changed(s);assert(m.page==Page::Menu);
     m.close(); m.enter(s);accept=false;touch(100,82);assert(m.page==Page::Error);
 }
