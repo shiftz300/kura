@@ -22,6 +22,7 @@
 #include "network_ui.hpp"
 #include "object_store.hpp"
 #include "object_wire.hpp"
+#include "object_http.hpp"
 #endif
 
 static constexpr uint16_t port = 9042;
@@ -58,6 +59,16 @@ static bool mount_baseline()
 #ifdef KURA_MONITOR
 static bool object_active;
 static uint8_t object_secret[32];
+static ObjectHttp object_http;
+static size_t dispatch_object(const uint8_t *request, size_t length, uint8_t *response)
+{
+    const uint64_t before_read = object_read_bytes(), before_write = object_write_bytes();
+    ObjectActivity activity;
+    size_t reply = object_dispatch(object_secret, request, length, response, KOW1_MAX_PACKET, &activity);
+    monitor_log(activity.operation, activity.name);
+    monitor_storage_io(object_read_bytes()-before_read, object_write_bytes()-before_write);
+    return reply;
+}
 static int serve_object()
 {
     // File-serving cache storage is idle while the dedicated object endpoint is active.
@@ -66,17 +77,16 @@ static int serve_object()
     auto *response = io_buffer + KOW1_MAX_PACKET+1;
     sockaddr_storage peer{};
     socklen_t addr_len = sizeof(peer);
+    constexpr size_t http_offset = 2*KOW1_MAX_PACKET+1;
+    static_assert(http_offset + ObjectHttp::scratch_size <= sizeof(io_buffer), "HTTP scratch fits");
     object_tick(millis());
+    object_http.poll(millis(), io_buffer + http_offset, dispatch_object);
     ssize_t n = recvfrom(listener, request, KOW1_MAX_PACKET+1, 0, (sockaddr *)&peer, &addr_len);
     if (n < 0) return errno;
     auto *traffic = monitor_udp();
     if (traffic) { traffic->rx_bytes += n; ++traffic->rx_packets; }
     if (n > (ssize_t)KOW1_MAX_PACKET) return 0;
-    const uint64_t before_read = object_read_bytes(), before_write = object_write_bytes();
-    ObjectActivity activity;
-    size_t reply = object_dispatch(object_secret, request, n, response, KOW1_MAX_PACKET, &activity);
-    monitor_log(activity.operation, activity.name);
-    monitor_storage_io(object_read_bytes()-before_read, object_write_bytes()-before_write);
+    size_t reply = dispatch_object(request, n, response);
     if (!reply) return 0;
     ssize_t sent = sendto(listener, response, reply, 0, (sockaddr *)&peer, addr_len);
     if (sent != (ssize_t)reply) {
@@ -161,6 +171,7 @@ static int stop_service()
 #endif
 #ifdef KURA_MONITOR
     if (object_active) {
+        object_http.end();
         object_store_close();
         object_active = false;
         mbedtls_platform_zeroize(object_secret, sizeof(object_secret));
@@ -366,6 +377,8 @@ static int start_objects(const StationCredentials *station, bool remember = fals
         object_active = true;
         err = open_listener();
         if (!err) {
+            int http_error = object_http.begin(address, port);
+            if (http_error) Serial.printf("OBJECT_HTTP errno=%d\n", http_error);
             int settings_error = remember ? wifi_settings_save(*station) : 0;
             if (!station) Serial.printf("SSID=Kura-CYD WPA2=%s\n", wifi_key);
             Serial.printf("OBJECT_READY ip=%s port=%u max_bytes=16777216 key=", address.toString().c_str(),port);

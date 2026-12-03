@@ -58,6 +58,7 @@ const char *firmware_file(const char *key) {
     switch (key[3]) {
         case 'i': return "image";
         case 'c': return "cover";
+        case 'x': return "xip";
         case 'p': return "profile";
         default: return nullptr;
     }

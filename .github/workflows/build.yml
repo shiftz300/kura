@@ -59,6 +59,8 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Ifirmware/cyd-node \
               tests/object_wire.cpp firmware/cyd-node/object_wire.cpp -lcrypto -o "$RUNNER_TEMP/object-wire"
           "$RUNNER_TEMP/object-wire"
+          c++ -std=c++17 -Wall -Wextra -Werror -Ifirmware/cyd-node tests/object_http.cpp -o "$RUNNER_TEMP/object-http"
+          "$RUNNER_TEMP/object-http"
           c++ -std=c++17 -Wall -Wextra -Werror -Itests/object-shim -Ifirmware/cyd-node \
               firmware/cyd-node/object_store.cpp tests/object_store.cpp -o "$RUNNER_TEMP/object-store"
           "$RUNNER_TEMP/object-store"
