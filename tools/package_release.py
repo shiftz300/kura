@@ -20,10 +20,11 @@ def desktop_suffix(platform):
 
 
 def required_files(platform):
+    common = {"LICENSE", "kura_wifi.py", "SHA256SUMS"}
     if platform == "cyd-esp32":
-        return {"kura-cyd-node.bin", "kura-cyd-probe.bin", "kura_wifi.py", *FIRMWARE_DOCS, "SHA256SUMS"}
-    return {"README.txt", "udp-client.md", "object-protocol.md", "kura_wifi.py", "SHA256SUMS",
-            *(program + desktop_suffix(platform) for program in DESKTOP_PROGRAMS)}
+        return common | {"kura-cyd-node.bin", "kura-cyd-probe.bin", *FIRMWARE_DOCS}
+    return common | {"README.txt", "udp-client.md", "object-protocol.md",
+                     *(program + desktop_suffix(platform) for program in DESKTOP_PROGRAMS)}
 
 
 def sums(entries):
@@ -35,7 +36,8 @@ def sums(entries):
 
 def package(platform, output):
     output.mkdir(parents=True, exist_ok=True)
-    entries = {"kura_wifi.py": (ROOT / "tools/kura_wifi.py").read_bytes()}
+    entries = {"LICENSE": (ROOT / "LICENSE").read_bytes(),
+               "kura_wifi.py": (ROOT / "tools/kura_wifi.py").read_bytes()}
     executables = set()
     if platform == "cyd-esp32":
         firmware = {

@@ -67,3 +67,7 @@ esptool --chip esp32 elf2image --output target/kura-cyd.bin target/xtensa-esp32-
 当前 Rust 板级入口是只读扇区探针，使用 CRC，在 400 kHz 初始化后切到 20 MHz，每轮顺序读取最多 16 MiB，交替使用 4 KiB 与 16 KiB 请求，核对各轮 CRC32。它用 16 KiB 扇区暂存、16 KiB 调用方缓冲和基准专用耗时数组。块设备、桌面文件与未来的远端资源适配器共用同一个后端接口。网络服务与具体文件系统的集成由上层提供。
 
 现有 FAT32/exFAT、UDP 窗口 6 和已验证的 SPI3 优化保留在 C/C++ 参考固件中，可用于与新适配器做同卡对照。[参考固件构建与运行](docs/cyd-reference.md) · [CYD 实板基准](docs/benchmarks.md) · [CYDnote 源码审计](docs/cydnote-audit.md)
+
+## 许可证
+
+Kura 自有代码采用 [Apache License 2.0](LICENSE)。第三方依赖适用各自的许可证。

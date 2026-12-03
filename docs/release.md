@@ -10,7 +10,7 @@
 | `kura-macos-x64.zip` | Intel Mac，macOS 15 Intel runner |
 | `kura-cyd-esp32.zip` | CYD 节点和探针应用镜像、烧录指南与节点 API |
 
-五个包的根目录都带有 USB 配网工具 `kura_wifi.py`，需要 Python 3 和 pyserial。桌面包还提供 `kura-fetch`、`kura-object` 和 `kura-probe` 三个原生程序。解压后，从以下两种网络方式中选择其一。
+五个包的根目录都带有 Apache‑2.0 许可证 `LICENSE` 和 USB 配网工具 `kura_wifi.py`。配网工具需要 Python 3 和 pyserial。桌面包还提供 `kura-fetch`、`kura-object` 和 `kura-probe` 三个原生程序。解压后，从以下两种网络方式中选择其一。
 
 | 方式 | 命令 | 接下来 |
 |---|---|---|

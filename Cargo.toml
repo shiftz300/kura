@@ -2,6 +2,7 @@
 name = "kura-backend"
 version = "0.2.0"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [lib]
@@ -24,3 +25,6 @@ tempfile = { version = "3.27", optional = true }
 members = ["adapters/sd", "client"]
 exclude = ["boards/cyd"]
 resolver = "3"
+
+[workspace.package]
+license = "Apache-2.0"
