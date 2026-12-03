@@ -358,6 +358,26 @@ static int serve_lan(char *args, size_t cache_size)
 }
 
 #ifdef KURA_MONITOR
+// Report the active object session on the wired console without rotating its key.
+static int report_object_session()
+{
+    if (!object_active || listener < 0) return ENOTCONN;
+    KuraWifiState active{};
+    kura_ui_snapshot(active);
+    if (active.station) {
+        Serial.print("FM1_SSID_HEX=");
+        for (const char *p = active.ssid; *p; ++p) Serial.printf("%02x", (uint8_t)*p);
+        Serial.println();
+    } else if (active.ap_password[0]) {
+        Serial.printf("SSID=Kura-CYD WPA2=%s\n", active.ap_password);
+    }
+    Serial.printf("OBJECT_READY ip=%s port=%u max_bytes=16777216 key=", address.toString().c_str(), port);
+    for (uint8_t byte : object_secret) Serial.printf("%02x", byte);
+    Serial.println();
+    mbedtls_platform_zeroize(&active, sizeof(active));
+    return 0;
+}
+
 static int start_objects(const StationCredentials *station, bool remember = false)
 {
     if (listener >= 0) return EBUSY;
@@ -721,6 +741,7 @@ void loop()
         else if (!strcmp(line, "help")) { print_help(); err = 0; }
 #ifdef KURA_MONITOR
         else if (!strcmp(line, "objects")) err = start_objects(nullptr);
+        else if (!strcmp(line, "objects-info")) err = report_object_session();
         else if (!strcmp(line, "objects-saved")) err = objects_saved();
         else if (!strcmp(line, "wifi-forget")) err = forget_wifi();
         else if (!strncmp(line, "objects-lan-save ", 17)) {
