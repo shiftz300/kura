@@ -11,16 +11,21 @@ Mode mode;
 bool available;
 TrafficMeter meter;
 kura_resource file;
+char file_name[33];
+IoLog io_log;
 DisplayState state{};
 uint32_t free_heap() { return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
 void publish() {
     state.sample = meter.snapshot(esp_timer_get_time());
+    memcpy(state.logs, io_log.entries, sizeof(state.logs));
+    state.log_revision = io_log.revision;
     dashboard_publish(state);
 }
 int counted_read(void *, uint64_t off, void *dst, size_t n, size_t *done) {
     *done = 0;
     int err = file.read(file.context, off, dst, n, done);
     if (mode != Mode::Off) meter.sd_bytes += *done;
+    if (!err && *done) monitor_log(IoOperation::Read, file_name);
     return err;
 }
 const char *name() {
@@ -28,8 +33,10 @@ const char *name() {
 }
 }
 
-kura_resource monitor_file(kura_resource source) {
+kura_resource monitor_file(kura_resource source, const char *path) {
     file = source;
+    const char *slash = path ? strrchr(path, '/') : nullptr;
+    display_name(file_name, slash ? slash + 1 : path ? path : "");
     return {nullptr, file.extent, counted_read, nullptr, nullptr};
 }
 kura_udp_counts *monitor_udp() { return mode == Mode::Off ? nullptr : &meter.udp; }
@@ -76,8 +83,9 @@ void monitor_status(bool mounted, bool online, uint32_t ip, uint16_t port) {
 }
 int monitor_view(const char *view) {
     if (!available) return ENODEV;
-    if (!strcmp(view, "live")) state.details = false;
-    else if (!strcmp(view, "details")) state.details = true;
+    if (!strcmp(view, "live")) state.view = DashboardView::Live;
+    else if (!strcmp(view, "details")) state.view = DashboardView::Details;
+    else if (!strcmp(view, "files")) state.view = DashboardView::Files;
     else return EINVAL;
     ++state.view_command;
     publish();
@@ -89,4 +97,9 @@ void monitor_storage_io(uint64_t read, uint64_t written) {
         meter.sd_bytes += read;
         meter.sd_write_bytes += written;
     }
+}
+
+void monitor_log(IoOperation operation, const char *name) {
+    if (mode != Mode::Off && operation != IoOperation::None)
+        io_log.record(operation, name, esp_timer_get_time());
 }

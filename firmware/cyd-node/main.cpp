@@ -18,6 +18,7 @@
 #ifdef KURA_MONITOR
 #include "monitor.hpp"
 #include "dashboard.hpp"
+#include "file_tree.hpp"
 #include "network_ui.hpp"
 #include "object_store.hpp"
 #include "object_wire.hpp"
@@ -72,7 +73,9 @@ static int serve_object()
     if (traffic) { traffic->rx_bytes += n; ++traffic->rx_packets; }
     if (n > (ssize_t)KOW1_MAX_PACKET) return 0;
     const uint64_t before_read = object_read_bytes(), before_write = object_write_bytes();
-    size_t reply = object_dispatch(object_secret, request, n, response, KOW1_MAX_PACKET);
+    ObjectActivity activity;
+    size_t reply = object_dispatch(object_secret, request, n, response, KOW1_MAX_PACKET, &activity);
+    monitor_log(activity.operation, activity.name);
     monitor_storage_io(object_read_bytes()-before_read, object_write_bytes()-before_write);
     if (!reply) return 0;
     ssize_t sent = sendto(listener, response, reply, 0, (sockaddr *)&peer, addr_len);
@@ -138,10 +141,12 @@ static int reserve_cache(size_t bytes, bool paged)
     return 0;
 }
 
-static int bind_cache(size_t bytes)
+static int bind_cache(size_t bytes, const char *path = nullptr)
 {
 #ifdef KURA_MONITOR
-    source = monitor_file(source);
+    source = monitor_file(source, path);
+#else
+    (void)path;
 #endif
     if (page_slots)
         return kura_pages_bind(&pages, page_slots, bytes/read_cache_size, &source, large_cache,
@@ -208,7 +213,7 @@ static int start_service(const char *path, bool show_credentials, size_t cache_s
     }
     source = kura_sdfat_file(published_file, published_file.fileSize(), false);
     err = reserve_cache(cache_size, cache_size > read_cache_size);
-    if (!err) err = bind_cache(cache_size);
+    if (!err) err = bind_cache(cache_size, path);
     if (err) { published_file.close(); release_cache(); return err; }
     // The storage-only board does not use ADC. Enable the ESP32 entropy source
     // briefly while the radio is off, then release it before Wi-Fi starts.
@@ -568,7 +573,7 @@ static void print_help()
     Serial.println("KOW1  AP: objects");
     Serial.println("KOW1 STA: objects-lan SSID_HEX PASSWORD_HEX");
     Serial.println("Saved Wi-Fi: objects-lan-save SSID_HEX PASSWORD_HEX | objects-saved | wifi-forget");
-    Serial.println("USB: stats | view live/details | tap X Y | monitor off/stats/screen | info /path");
+    Serial.println("USB: stats | screen | view live/details/files | tap X Y | monitor off/stats/screen | info /path");
 #endif
     Serial.println("Control: stop | help. Diagnostics: selftest | lanbench");
 }
@@ -651,6 +656,29 @@ static void handle_network_touch()
     if (err) kura_ui_failed(err);
 }
 
+static void report_screen()
+{
+    const auto screen = dashboard_screen();
+    if (screen.view == DashboardView::Files) {
+        const auto &folder = screen.folder;
+        Serial.printf("SCREEN files path=%s loading=%u status=%u count=%u prev=%u next=%u\n",
+                      folder.path[0] ? folder.path : "/", unsigned(screen.loading), unsigned(folder.status),
+                      unsigned(folder.count), unsigned(folder.previous), unsigned(folder.next));
+        if (!screen.loading && folder.status == FileStatus::Ready)
+            for (unsigned i = 0; i < folder.count; ++i)
+                Serial.printf("SCREEN %s %s\n", folder.entries[i].directory ? "dir" : "file",
+                              folder.entries[i].name);
+    } else if (screen.view == DashboardView::Live) {
+        Serial.println("SCREEN live");
+        for (const auto &entry : screen.logs) {
+            if (entry.operation == IoOperation::None) continue;
+            char line[64];
+            format_log(entry, line);
+            Serial.printf("SCREEN %s\n", line);
+        }
+    } else Serial.println("SCREEN details");
+}
+
 static int serial_tap(const char *args)
 {
     unsigned x, y;
@@ -693,6 +721,7 @@ void loop()
             if (!err) err = start_objects(&station);
         }
         else if (!strcmp(line, "stats")) { monitor_report(); err = 0; }
+        else if (!strcmp(line, "screen")) { report_screen(); err = 0; }
         else if (!strncmp(line, "tap ", 4)) err = serial_tap(line+4);
         else if (!strncmp(line, "view ", 5)) err = monitor_view(line+5);
         else if (!strncmp(line, "info /", 6)) {
@@ -727,6 +756,7 @@ void loop()
     }
 #ifdef KURA_MONITOR
     handle_network_touch();
+    file_tree_poll(sd, mounted);
 #endif
     if (listener >= 0) {
         static uint32_t link_check_ms;
@@ -748,9 +778,15 @@ void loop()
             stop_service();
             if (err == EIO && high_clock) {
                 high_clock = false;
+#ifdef KURA_MONITOR
+                file_tree_unmount();
+#endif
                 sd.end();
                 mounted = mount_baseline();
                 Serial.printf("card re-probe at 20 MHz: %s\n", mounted ? "ok" : "failed");
+#ifdef KURA_MONITOR
+                monitor_status(mounted, false, 0, port);
+#endif
             }
         }
     } else {

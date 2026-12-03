@@ -50,7 +50,7 @@ int main() {
         assert(sent <= width*height);
         for (int x=0; x<width; ++x) {
             for (int y=0; y<height; ++y) {
-                uint16_t pixel = y%24 ? 0 : 0x2124;
+                uint16_t pixel = y%(FlowPlot::group_height/2) ? 0 : 0x2124;
                 for (int k=0; k<FlowPlot::channels; ++k) {
                     int b = history[x+1][k], a = history[x][k];
                     if (b==255) continue;

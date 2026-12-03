@@ -15,7 +15,7 @@ Kura 是一个面向不同存储设备的 Rust backend。应用打开一个资�
 
 FM‑1 固件可以链接无堆分配的 C 对象驱动，在主循环中异步读写 Kura 外存。[固件接入](docs/firmware-storage.md)
 
-若要只读发布卡上的普通文件，可在任一配网命令末尾加 `--file /music/sample.wav`，再用 `kura-fetch HOST:PORT ./sample.wav` 下载。更换模式或文件时加 `--stop-first`，工具会先结束当前服务；也可在串口输入 `stop`。轻触屏幕切换流量与节点详情，串口 `stats` 可读取同一份统计。[节点管理 API](docs/node-api.md) · [实板对照](docs/cyd-validation.md) · [各平台包与发布](docs/release.md)
+若要只读发布卡上的普通文件，可在任一配网命令末尾加 `--file /music/sample.wav`，再用 `kura-fetch HOST:PORT ./sample.wav` 下载。更换模式或文件时加 `--stop-first`，工具会先结束当前服务；也可在串口输入 `stop`。主屏底部显示最新三条文件读写记录。点 **Details** 查看节点详情，点 **Files** 只读浏览 SD 卡的目录和文件名。串口 `stats` 可读取同一份统计。[节点管理 API](docs/node-api.md) · [实板对照](docs/cyd-validation.md) · [各平台包与发布](docs/release.md)
 
 ## 代码边界
 

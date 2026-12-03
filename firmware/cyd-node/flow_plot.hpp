@@ -8,7 +8,7 @@
 // are submitted. The sink consumes a tightly packed RGB565 rectangle.
 class FlowPlot {
 public:
-    static constexpr int width = 296, height = 96, group_height = height / 2;
+    static constexpr int width = 296, height = 64, group_height = height / 2;
     static constexpr uint8_t missing = 255;
     static constexpr int channels = 4;
     using Point = std::array<uint8_t,channels>;
@@ -70,7 +70,7 @@ public:
                 int x0 = first*tile_w, x1 = std::min(width, end*tile_w);
                 int y0 = band*tile_h, stride = x1-x0;
                 for (int y=0; y<tile_h; ++y)
-                    std::fill_n(pixels.data()+y*stride, stride, (y+y0)%24 ? 0 : grid);
+                    std::fill_n(pixels.data()+y*stride, stride, (y+y0)%(group_height/2) ? 0 : grid);
                 for (int x=x0; x<x1; ++x) {
                     for (int k=0; k<channels; ++k) {
                         auto span = segment(history[x][k],history[x+1][k]);

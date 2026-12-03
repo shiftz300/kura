@@ -74,7 +74,8 @@ Status status_of(int e) {
 }
 
 size_t object_dispatch(const uint8_t secret[32], const uint8_t *p, size_t n,
-                       uint8_t *out, size_t capacity) {
+                       uint8_t *out, size_t capacity, ObjectActivity *activity) {
+    if (activity) *activity = {};
     if (!secret || !p || !out || n<KOW1_HEADER+KOW1_TAG || n>KOW1_MAX_PACKET ||
         memcmp(p,"KOW1",4) != 0 || (p[4]&0x80)) return 0;
     const uint8_t op = p[4], key_len = p[6];
@@ -144,5 +145,10 @@ size_t object_dispatch(const uint8_t secret[32], const uint8_t *p, size_t n,
     kura_be_store(out+40,4,result.crc32);
     kura_be_store(out+44,2,data_size);
     const size_t body = base+data_size;
-    return tag(secret,out,body,out+body) ? body+KOW1_TAG : 0;
+    if (!tag(secret,out,body,out+body)) return 0;
+    if (activity && status == Ok && (op == Read || op == Commit)) {
+        activity->operation = op == Read ? IoOperation::Read : IoOperation::Write;
+        memcpy(activity->name, key, key_len + 1);
+    }
+    return body+KOW1_TAG;
 }

@@ -24,6 +24,7 @@ const std::array<uint8_t,32> secret = [] {
 }();
 unsigned calls[7] = {};
 int store_error;
+ObjectActivity activity;
 
 int object_stat(const char *key, ObjectInfo &out) {
     assert(!strcmp(key,"x"));
@@ -81,7 +82,7 @@ Bytes request(uint8_t op,uint64_t tx=0,uint64_t gen=0,uint64_t arg=0,uint32_t cr
 }
 Bytes dispatch(const Bytes &p,size_t cap=KOW1_MAX_PACKET) {
     Bytes out(cap+1,0x9a);
-    size_t n=object_dispatch(secret.data(),p.data(),p.size(),out.data(),cap);
+    size_t n=object_dispatch(secret.data(),p.data(),p.size(),out.data(),cap,&activity);
     assert(n<=cap && out.back()==0x9a);
     out.resize(n);
     return out;
@@ -109,7 +110,7 @@ int main() {
     auto pkt=sign(stat);
     for (size_t i=0; i<pkt.size(); ++i) {
         auto corrupt=pkt; corrupt[i]^=0x40;
-        assert(dispatch(corrupt).empty());
+        assert(dispatch(corrupt).empty() && activity.operation == IoOperation::None);
     }
     for (size_t n=0; n<pkt.size(); ++n)
         assert(dispatch(Bytes(pkt.begin(),pkt.begin()+n)).empty());
@@ -120,12 +121,15 @@ int main() {
     auto read=request(2,0,4,5,6);
     assert(dispatch(sign(read),70).empty() && calls[2]==0);
     auto r=response(read);
+    assert(activity.operation == IoOperation::Read && !strcmp(activity.name, "x"));
     assert(r.size()==55 && kura_be_load(r.data()+44,2)==6 && !memcmp(&r[49],"kow123",6));
     response(request(3,12,4,10,0x11223344));
     auto write=request(4,12,0,1,0,{'1','2','3'});
     auto w=response(write);
     assert(kura_be_load(w.data()+32,8)==4 && w==response(write));
+    assert(activity.operation == IoOperation::None);
     auto c=response(request(5,12));
+    assert(activity.operation == IoOperation::Write && !strcmp(activity.name, "x"));
     assert(kura_be_load(c.data()+24,8)==5 && kura_be_load(c.data()+32,8)==10);
     response(request(6,12));
 
@@ -133,6 +137,11 @@ int main() {
                           {EBADMSG,6},{EIO,7},{EFBIG,8},{ENOSPC,9}}) {
         store_error=e.first; response(stat,e.second);
     }
+    store_error=EIO;
+    response(read,7);
+    assert(activity.operation == IoOperation::None);
+    response(request(5,12),7);
+    assert(activity.operation == IoOperation::None);
     store_error=0;
     std::array<unsigned,7> before;
     std::copy_n(calls,7,before.begin());

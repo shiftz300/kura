@@ -15,7 +15,8 @@
 | `stop` | 关闭当前服务、取消未提交的上传并停止无线电。已提交的对象保留在卡上，可在同一次开机中改用另一种网络模式。 |
 | `stats` | 返回 `NODE`、一个空格以及一行 JSON。 |
 | `monitor off` / `monitor stats` / `monitor screen` | 开始一个新统计周期，依次对应关闭采集、只采集、采集并显示。 |
-| `view live` / `view details` | 请求显示任务切页，可以轮询快照的 `view` 确认生效。 |
+| `screen` | 读取最近绘制的文件页或主屏日志，供串口测试。 |
+| `view live` / `view details` / `view files` | 请求显示任务切页，可以轮询快照的 `view` 确认生效。 |
 | `tap X Y` | 通过 USB 向显示任务提交一次触点，用于自动验收。原点位于横屏左上角，X 为 0–319，Y 为 0–239。返回成功表示已入队，页面转换以随后的 `stats.view` 为准。 |
 | 屏幕上的 `Network` | 选择 `Join Wi-Fi` 扫描或手动输入 SSID，或选择 `Start hotspot` 开启设备接入点。两条路径均启动 KOW1 对象服务。已连接时可查看地址、按需显示会话凭据或停止服务。普通文件发布使用 USB 命令。 |
 
