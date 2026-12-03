@@ -159,14 +159,14 @@ dependencies = [
 
 [[package]]
 name = "kura-backend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "kura-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "getrandom",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "kura-sd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embedded-sdmmc-types",
  "kura-backend",

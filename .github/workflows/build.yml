@@ -62,6 +62,10 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Werror -Itests/object-shim -Ifirmware/cyd-node \
               firmware/cyd-node/object_store.cpp tests/object_store.cpp -o "$RUNNER_TEMP/object-store"
           "$RUNNER_TEMP/object-store"
+          c++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Itests/object-shim -Ifirmware/cyd-node \
+              tests/object_client.cpp firmware/cyd-node/object_store.cpp \
+              firmware/cyd-node/object_wire.cpp build/libkura.a -lcrypto -o "$RUNNER_TEMP/object-client"
+          "$RUNNER_TEMP/object-client"
       - run: python tools/package_release.py ${{ matrix.package }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

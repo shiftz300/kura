@@ -13,6 +13,8 @@ Kura 是一个面向不同存储设备的 Rust backend。应用打开一个资�
 
 两种模式默认启动对象读写。把 USB 返回的会话密钥通过隐藏输入设置为 `KURA_OBJECT_KEY`，再用 `kura-object HOST:PORT put preset-a ./preset.bin` 上传，或用 `kura-object HOST:PORT get preset-a ./copy.bin` 下载到新文件。会话密钥与 Wi-Fi 口令分别用于认证对象请求和连接网络。[配网与隐藏输入步骤](docs/cyd-firmware.md) · [对象协议](docs/object-protocol.md)
 
+FM‑1 固件可以链接无堆分配的 C 对象驱动，在主循环中异步读写 Kura 外存。[固件接入](docs/firmware-storage.md)
+
 若要只读发布卡上的普通文件，可在任一配网命令末尾加 `--file /music/sample.wav`，再用 `kura-fetch HOST:PORT ./sample.wav` 下载。更换模式或文件时加 `--stop-first`，工具会先结束当前服务；也可在串口输入 `stop`。轻触屏幕切换流量与节点详情，串口 `stats` 可读取同一份统计。[节点管理 API](docs/node-api.md) · [实板对照](docs/cyd-validation.md) · [各平台包与发布](docs/release.md)
 
 ## 代码边界
