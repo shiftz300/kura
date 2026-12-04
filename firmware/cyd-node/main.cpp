@@ -194,21 +194,6 @@ static int stop_service()
     return err ? err : stopped;
 }
 
-// Called on the service core while the hardware entropy source is enabled.
-// A host can reconnect to the same SSID after switching between KUD1 and KOW1.
-static const char *boot_ap_password()
-{
-    static char password[33];
-    if (!password[0]) {
-        uint8_t raw[16];
-        esp_fill_random(raw,sizeof(raw));
-        for (size_t i = 0; i < sizeof(raw); ++i)
-            snprintf(password + 2*i,3,"%02x",raw[i]);
-        mbedtls_platform_zeroize(raw,sizeof(raw));
-    }
-    return password;
-}
-
 static int start_service(const char *path, bool show_credentials, size_t cache_size = read_cache_size,
                          const StationCredentials *station = nullptr)
 {
@@ -225,11 +210,13 @@ static int start_service(const char *path, bool show_credentials, size_t cache_s
     source = kura_sdfat_file(published_file, published_file.fileSize(), false);
     err = reserve_cache(cache_size, cache_size > read_cache_size);
     if (!err) err = bind_cache(cache_size, path);
+    NodeCredentials credentials;
+    if (!err && !station) err = node_credentials_load(credentials);
     if (err) { published_file.close(); release_cache(); return err; }
+    const char *password = credentials.hotspot_password;
     // The storage-only board does not use ADC. Enable the ESP32 entropy source
     // briefly while the radio is off, then release it before Wi-Fi starts.
     bootloader_random_enable();
-    const char *password = station ? nullptr : boot_ap_password();
     do { esp_fill_random(&generation, sizeof(generation)); } while (!generation);
     bootloader_random_disable();
     int channel = 0, rssi = 0;
@@ -358,7 +345,7 @@ static int serve_lan(char *args, size_t cache_size)
 }
 
 #ifdef KURA_MONITOR
-// Report the active object session on the wired console without rotating its key.
+// Report the active object service on the wired console.
 static int report_object_session()
 {
     if (!object_active || listener < 0) return ENOTCONN;
@@ -382,17 +369,17 @@ static int start_objects(const StationCredentials *station, bool remember = fals
 {
     if (listener >= 0) return EBUSY;
     if (!mounted) return ENODEV;
+    NodeCredentials credentials;
     int err = kura_wifi_stop();
+    if (!err) err = node_credentials_load(credentials);
     if (!err) err = object_store_open(sd);
     if (err) return err;
-    bootloader_random_enable();
-    esp_fill_random(object_secret, sizeof(object_secret));
-    const char *wifi_key = station ? nullptr : boot_ap_password();
-    bootloader_random_disable();
+    const char *wifi_key = credentials.hotspot_password;
     int channel = 0, rssi = 0;
     err = station ? kura_sta_start(station->ssid,station->ssid_len,station->pass,station->pass_len,address,channel,rssi)
                   : kura_ap_start(wifi_key,address);
     if (!err) {
+        memcpy(object_secret, credentials.object_key, sizeof(object_secret));
         lan_active = station != nullptr;
         object_active = true;
         err = open_listener();
@@ -425,6 +412,16 @@ static int objects_saved()
     StationCredentials station;
     int err = wifi_settings_load(station);
     return err ? err : start_objects(&station);
+}
+
+static int import_object_key(char *hex)
+{
+    if (listener >= 0) return EBUSY;
+    NodeCredentials credentials;
+    size_t size;
+    if (!decode(hex, credentials.object_key, sizeof(credentials.object_key), size) ||
+        size != sizeof(credentials.object_key)) return EINVAL;
+    return node_credentials_import(credentials.object_key);
 }
 
 static int forget_wifi()
@@ -605,7 +602,9 @@ static void print_help()
 #ifdef KURA_MONITOR
     Serial.println("KOW1  AP: objects");
     Serial.println("KOW1 STA: objects-lan SSID_HEX PASSWORD_HEX");
+    Serial.println("KOW1 migration over USB: objects-key-import KEY_HEX (before initial setup)");
     Serial.println("Saved Wi-Fi: objects-lan-save SSID_HEX PASSWORD_HEX | objects-saved | wifi-forget");
+    Serial.println("Hotspot on boot: hotspot-boot on | hotspot-boot off");
     Serial.println("USB: stats | screen | view live/details/files | tap X Y | monitor off/stats/screen | info /path");
 #endif
     Serial.println("Control: stop | help. Diagnostics: selftest | lanbench");
@@ -641,6 +640,15 @@ void setup()
         int err = wifi_settings_load(saved);
         if (!err) kura_ui_saved(saved.ssid,saved.ssid_len);
         else if (err != ENOENT) Serial.printf("Wi-Fi settings unavailable errno=%d\n",err);
+    }
+    if (mounted) {
+        bool enabled;
+        int err = hotspot_boot_enabled(enabled);
+        if (!err && enabled) err = start_objects(nullptr);
+        if (err) {
+            Serial.printf("Hotspot boot errno=%d\n",err);
+            kura_ui_failed(err);
+        }
     }
 #endif
     Serial.println("Kura ready. Type help for AP and STA commands.");
@@ -742,7 +750,11 @@ void loop()
 #ifdef KURA_MONITOR
         else if (!strcmp(line, "objects")) err = start_objects(nullptr);
         else if (!strcmp(line, "objects-info")) err = report_object_session();
+        else if (!strncmp(line, "objects-key-import ", sizeof("objects-key-import ")-1))
+            err = import_object_key(line + sizeof("objects-key-import ")-1);
         else if (!strcmp(line, "objects-saved")) err = objects_saved();
+        else if (!strcmp(line, "hotspot-boot on")) err = hotspot_boot_set(true);
+        else if (!strcmp(line, "hotspot-boot off")) err = hotspot_boot_set(false);
         else if (!strcmp(line, "wifi-forget")) err = forget_wifi();
         else if (!strncmp(line, "objects-lan-save ", 17)) {
             StationCredentials station;

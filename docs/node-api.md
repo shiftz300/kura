@@ -10,6 +10,7 @@
 | `serve64 /folder/name.bin` | 使用 64 KiB 分页读缓存发布一个文件。 |
 | `serve-lan SSID_HEX PASSWORD_HEX /path` / `serve64-lan SSID_HEX PASSWORD_HEX /path` | 加入现有网络并发布指定文件，分别使用 4 KiB 或 64 KiB 读缓存。路径始于斜杠，可含空格。 |
 | `objects` / `objects-lan SSID_HEX PASSWORD_HEX` | 启动 AP 或加入现有网络，开放同一组 KOW1 对象读写操作。 |
+| `objects-key-import KEY_HEX` | 在服务空闲且首次创建持久化凭据前，通过 USB 导入升级前的 32 字节对象密钥。 |
 | `objects-lan-save SSID_HEX PASSWORD_HEX` | 启动 STA 对象服务并保存该网络。另返回 `WIFI_SETTINGS errno=N` 报告保存结果，连接状态由命令最后的应答报告。 |
 | `objects-saved` / `wifi-forget` | 使用 LittleFS 中保存的网络启动 KOW1，或在服务空闲时删除已保存的网络。 |
 | `stop` | 关闭当前服务、取消未提交的上传并停止无线电。已提交的对象保留在卡上，可在同一次开机中改用另一种网络模式。 |
@@ -27,7 +28,7 @@
 
 ## 选择网络与切换服务
 
-AP 可以直接连接设备。热点名称固定为 `Kura-CYD`。节点于本次开机首次需要热点时生成 128 位随机 WPA2 口令，经 USB 或屏幕提供。口令仅存在 RAM，停止服务、在 KOW1 与 KUD1 间切换或暂时改用 STA 后，同一次开机仍可用原口令重连。断电或重启后请重新读取口令。STA 需要开启 DHCP、允许客户端互访的 2.4 GHz WPA2 个人网络，主机沿当前网络访问节点。两种模式都由节点报告实际 IP 和端口。普通文件服务的终点行是 `FILE_READY ip=... port=9042`，对象服务的终点行是 `OBJECT_READY ip=... port=9042 max_bytes=16777216 key=...`。每条串口命令还会返回最终的 `command errno`。
+AP 可以直接连接设备。热点名称固定为 `Kura-CYD`。节点首次启动热点或对象服务时，在内部 Flash 的 LittleFS 原子保存 128 位随机 WPA2 口令和 256 位随机对象密钥。KOW1 与 KUD1 共用热点口令，AP 与 STA 共用对象密钥。凭据可跨断电和服务重启复用，经 USB 或屏幕查看。STA 需要开启 DHCP、允许客户端互访的 2.4 GHz WPA2 个人网络，主机沿当前网络访问节点。两种模式都由节点报告实际 IP 和端口。普通文件服务的终点行是 `FILE_READY ip=... port=9042`，对象服务的终点行是 `OBJECT_READY ip=... port=9042 max_bytes=16777216 key=...`。每条串口命令还会返回最终的 `command errno`。
 
 下面的串口序列在同一次开机中依次使用 STA 对象服务、AP 文件发布和 STA 文件发布。示例网络名 `KuraLab` 和口令 `example123` 均为演示值。实际使用时将各自原始 UTF-8 字节编码为十六进制，路径直接输入。SSID 为 1–32 字节，口令通常为 8–63 字节，也可以使用 64 个十六进制字符的 WPA2 PSK。
 
@@ -42,7 +43,7 @@ stop
 objects
 ```
 
-一次发布一种服务。切换前等 `stop` 返回成功。输入无效、关联失败或 DHCP 超时时，串口返回正 errno。纠正网络参数后可重新启动或改用 AP。已发布的 STA 节点收到断链事件时结束服务、关闭文件和未提交事务，并报告断线；再次启动对象服务会得到新的会话密钥。另一个服务仍在运行时，新启动命令返回 `EBUSY`。设备将 Wi-Fi 配置保存在 RAM。使用 STA 发布单个文件和对象的持续时间由用户通过 `stop` 控制，`lanbench` 测试源另有 180 秒空闲回收。
+一次发布一种服务。切换前等 `stop` 返回成功。输入无效、关联失败或 DHCP 超时时，串口返回正 errno。纠正网络参数后可重新启动或改用 AP。已发布的 STA 节点收到断链事件时结束服务、关闭文件和未提交事务，并报告断线；再次启动对象服务沿用已保存的对象密钥。另一个服务仍在运行时，新启动命令返回 `EBUSY`。使用 STA 发布单个文件和对象的持续时间由用户通过 `stop` 控制，`lanbench` 测试源另有 180 秒空闲回收。
 
 ## 写入与读取托管对象
 
@@ -89,4 +90,4 @@ python3 bench/wifi_modes.py /dev/cu.usbserial-XXXX mode-switch.csv
 
 默认按 STA → AP → STA 顺序测试。`--modes sta` 可只测现有局域网，`--modes ap sta ap` 可从热点开始。串口全程保持打开。脚本在每种模式下使用 `kura-object` 上传和下载 8193 字节（`--bytes` 可调），核对 SHA-256，再通过 `kura-fetch` 下载所有权标记 `/KURA/objects/OWNER.KUR` 并验证其内容。每轮复用本次测试新建的随机 `wifi-…` 对象，检查上一轮的对象代号；该测试对象会保留在卡上。完成每轮后检查节点已经下线且监控周期和启动计时连续。CSV 仅记录成功的传输、模式、测试键、字节数、校验值和客户端耗时，退出状态反映总体是否通过。
 
-STA 的 SSID 和口令在终端输入。脚本检查两种 AP 服务共用本次开机的热点口令、每轮 KOW1 使用新会话密钥。它提示测试人员连接 `Kura-CYD`、传输结束后恢复原网络，一轮 AP 验收包含两次连接。测试台可以用 `--host-hook /absolute/path/to/program` 指定自有网络控制程序。脚本以 `join` 或 `restore` 作为其唯一参数，通过标准输入传 JSON。`join` 收到 `ssid` 和 `password`，应在主机获得可达板子的路由后返回；`restore` 收到 `{}`，应恢复测试前的连接。脚本会在传输失败时同样请求恢复，未指定 hook 时所有网络切换均由操作人员完成。
+STA 的 SSID 和口令在终端输入。脚本检查 KUD1 和 KOW1 共用保存的热点口令，且切换服务、AP 和 STA 后对象密钥保持一致。它提示测试人员连接 `Kura-CYD`、传输结束后恢复原网络，一轮 AP 验收包含两次连接。测试台可以用 `--host-hook /absolute/path/to/program` 指定自有网络控制程序。脚本以 `join` 或 `restore` 作为其唯一参数，通过标准输入传 JSON。`join` 收到 `ssid` 和 `password`，应在主机获得可达板子的路由后返回；`restore` 收到 `{}`，应恢复测试前的连接。脚本会在传输失败时同样请求恢复，未指定 hook 时所有网络切换均由操作人员完成。

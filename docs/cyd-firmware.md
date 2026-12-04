@@ -28,7 +28,7 @@ esptool --chip esp32 --port PORT -b 460800 write-flash 0x10000 kura-cyd-node.bin
 | 使用场景 | 触摸操作 |
 |---|---|
 | 已有 2.4 GHz 网络 | 选择 **Join Wi-Fi**，点选网络名称，或点 **Enter SSID** 输入。用键盘输入密码，点 **Connect** 并等待连接。**Show** 可临时查看输入。 |
-| CYD 自建热点 | 选择 **Start hotspot**。启动后在 **Connection** 页点 **Show credentials** 查看本次开机的 WPA2 口令，电脑加入屏幕所示网络。 |
+| CYD 自建热点 | 选择 **Start hotspot**。启动后在 **Connection** 页点 **Show credentials** 查看保存的 WPA2 口令，电脑或 FM-1 加入 `Kura-CYD`。 |
 
 **Connection** 显示 UDP 地址和端口；点击 **Show credentials** 可查看对象会话密钥。**Hide credentials** 隐藏密钥，**Back** 回到原来的页面。**Stop service** 需要再点 **Stop** 才会中断连接。通过屏幕启动的是对象服务，普通文件发布可通过 USB 选择。
 
@@ -39,7 +39,11 @@ esptool --chip esp32 --port PORT -b 460800 write-flash 0x10000 kura-cyd-node.bin
 
 屏幕键盘覆盖英文字母、数字、标点和空格。用 **Shift** 切换大小写，用 **123** 和 **More** 切换数字与符号。密码默认遮挡。在扫描列表选中网络时，设备直接使用扫描到的 SSID 字节。内置字库把无法显示的字符画成问号，并显示列表行号。隐藏的中文 SSID，或需要输入法的密码，可以在电脑终端输入或粘贴，再由 USB 工具提交。
 
-密码页默认开启 **Remember**。成功接入并启动对象服务后，节点把一个 STA 网络保存在内部 Flash 的 LittleFS。以后开机可点 **Network → Saved Wi-Fi → Reconnect**。开机先停在空闲页，用户主动重连后才开放 UDP。可关闭 **Remember** 做一次性连接，也可用 **Saved Wi-Fi → Forget** 删除保存的网络。热点口令按开机生成。设备未启用 Flash 加密时，读取 Flash 的人员也能读取保存的 Wi-Fi 凭据。
+密码页默认开启 **Remember**。成功接入并启动对象服务后，节点把一个 STA 网络保存在内部 Flash 的 LittleFS。以后开机可点 **Network → Saved Wi-Fi → Reconnect**。可关闭 **Remember** 做一次性连接，也可用 **Saved Wi-Fi → Forget** 删除保存的 STA 网络。
+
+CYD 首次启用热点或对象服务时在 LittleFS 保存热点口令和对象密钥。重新启动对应服务和设备后仍会使用这组凭据。FM‑1 对固定地址的 `Kura-CYD` 配对一次即可复用。启用 Flash 加密可以保护设备内部保存的凭据。
+
+通过 USB 串口发送 `hotspot-boot on`，以后开机会在 SD 卡挂载后自动开启 `Kura-CYD` 和对象服务。发送 `hotspot-boot off` 恢复下次开机等待手动选择。两条命令只保存启动偏好，当下可用 **Start hotspot** 或 **Stop service** 切换连接。
 
 ## 从 USB 选择无线连接方式
 
@@ -50,9 +54,9 @@ STA 对象服务可加 `--remember` 保存设置，或加 `--saved` 用之前保
 | 无线模式 | 命令 | 如何连接 |
 |---|---|---|
 | STA | `python3 kura_wifi.py PORT --mode sta` | 按提示输入 2.4 GHz Wi-Fi 的 SSID 和口令，板子从路由器获取地址。电脑可保持现有联网方式，网络须允许它访问板卡。 |
-| AP | `python3 kura_wifi.py PORT --mode ap` | 板子创建 `Kura-CYD` 热点。电脑使用 USB 输出的 WPA2 口令加入，同一次开机切换服务时可复用，板子重启后需读取新口令。 |
+| AP | `python3 kura_wifi.py PORT --mode ap` | 板子创建 `Kura-CYD` 热点。电脑用 USB 输出的 WPA2 口令加入，板子重启后继续使用同一口令。 |
 
-默认启动 KOW1 对象服务。工具通过串口配置板子并取得会话密钥。复制本次的 64 个十六进制字符，在下载桌面包的电脑上用对应命令隐藏输入。
+默认启动 KOW1 对象服务。工具通过串口配置板子并取得对象密钥。复制 64 个十六进制字符，在下载桌面包的电脑上用对应命令隐藏输入。
 
 ```sh
 # Bash / zsh，执行后粘贴密钥并按回车

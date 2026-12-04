@@ -43,7 +43,7 @@ def host_network(hook, action, password=None):
         values = {"ssid": "Kura-CYD", "password": password} if action == "join" else {}
         subprocess.run([hook, action], input=json.dumps(values), text=True, check=True, timeout=120)
     elif action == "join":
-        print(f"Connect the host to Kura-CYD with this boot's password: {password}")
+        print(f"Connect the host to Kura-CYD with its saved password: {password}")
         input("Press Enter once the host can reach the board: ")
     else:
         input("Restore the host's previous network, then press Enter: ")
@@ -55,7 +55,7 @@ def service(uart, mode, request, file_mode, hook, expected_ap_password):
     try:
         if mode == "ap":
             if expected_ap_password is not None and expected_ap_password != ap_password:
-                raise RuntimeError("AP password changed within the same boot")
+                raise RuntimeError("the saved AP password changed")
             host_network(hook, "join", ap_password)
         yield endpoint, key, ap_password
     finally:
@@ -85,7 +85,7 @@ def verify(args, uart, out, tmp, requests, name):
         raise RuntimeError("a service is active; stop it before running the matrix")
     elapsed_board = initial["time_us"]
     generation = None
-    previous_session_key = boot_password = None
+    object_key = hotspot_password = None
     for step, mode in enumerate(args.modes, 1):
         def record(protocol, operation, key, data, started):
             elapsed = round((time.monotonic() - started) * 1000, 2)
@@ -98,14 +98,14 @@ def verify(args, uart, out, tmp, requests, name):
         sha = hashlib.sha256(payload).hexdigest()
         source = tmp / "source"
         source.write_bytes(payload)
-        with service(uart, mode, requests[mode][0], False, args.host_hook, boot_password) as (endpoint, session_key, password):
-            if previous_session_key == session_key:
-                raise RuntimeError("object session key was reused")
-            previous_session_key = session_key
+        with service(uart, mode, requests[mode][0], False, args.host_hook, hotspot_password) as (endpoint, session_key, password):
+            if object_key is not None and object_key != session_key:
+                raise RuntimeError("the saved object key changed")
+            object_key = session_key
             if password is not None:
-                boot_password = password
+                hotspot_password = password
             def obj(*parts):
-                return run_client(args.object_client, [endpoint, *parts], session_key)
+                return run_client(args.object_client, [endpoint, *parts], object_key)
             info = obj("stat", name)
             if ((generation is None and info.get("exists") != "false") or
                     (generation is not None and info.get("generation") != generation)):
@@ -121,7 +121,7 @@ def verify(args, uart, out, tmp, requests, name):
             if get.get("generation") != generation or get.get("sha256") != sha or destination.read_bytes() != payload:
                 raise RuntimeError("GET verification failed")
             record("KOW1", "get", name, payload, started)
-        with service(uart, mode, requests[mode][1], True, args.host_hook, boot_password) as (endpoint, _, _password):
+        with service(uart, mode, requests[mode][1], True, args.host_hook, hotspot_password) as (endpoint, _, _password):
             path = tmp / f"marker-{step}"
             started = time.monotonic()
             run_client(args.file_client, ["--sha256", hashlib.sha256(MARKER).hexdigest(), endpoint, path])

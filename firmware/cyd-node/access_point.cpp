@@ -112,7 +112,9 @@ int kura_ap_start(const char *password, IPAddress &address)
     config.ap.ssid_len = 8;
     config.ap.channel = 1;
     config.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    config.ap.max_connection = 1;
+    // The FM-1 fetch stage and its installer associate separately. Keep room
+    // for the installer if the first association has not been released yet.
+    config.ap.max_connection = 4;
     config.ap.beacon_interval = 100;
     memcpy(config.ap.password, password, n);
     int err = start_radio(WIFI_MODE_AP, config);
@@ -121,6 +123,7 @@ int kura_ap_start(const char *password, IPAddress &address)
     if (!(xEventGroupWaitBits(events, ap_ready, pdTRUE, pdFALSE, pdMS_TO_TICKS(3000)) & ap_ready))
         err = ETIMEDOUT;
     else if (esp_netif_get_ip_info(ap_interface, &info) != ESP_OK || !info.ip.addr) err = EIO;
+    if (!err && esp_wifi_set_inactive_time(WIFI_IF_AP, 30) != ESP_OK) err = EIO;
     if (err) { kura_wifi_stop(); return err; }
     address = IPAddress(info.ip.addr);
     return 0;
