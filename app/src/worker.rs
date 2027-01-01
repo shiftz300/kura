@@ -101,17 +101,20 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
             check(n <= MIB, "range too large")?;
             let name = fields.next().unwrap_or("");
             name_ok(name)?;
-            let mut buf = vec![0; n as usize];
+            // Keep the short header and its first data bytes in one write.
+            const HEADER: &[u8] = b"DATA\n";
+            let mut buf = vec![0; HEADER.len() + n as usize];
+            let (header, data) = buf.split_at_mut(HEADER.len());
+            header.copy_from_slice(HEADER);
             // A failed range has emitted no payload. Fail this request only,
             // keeping the volume session aligned for other open files.
             if let Err(e) = regular(name)
-                .and_then(|file| std::os::unix::fs::FileExt::read_exact_at(&file, &mut buf, offset))
+                .and_then(|file| std::os::unix::fs::FileExt::read_exact_at(&file, data, offset))
             {
                 eprintln!("read {name}: {e}");
                 send(input.get_mut(), "ERROR")?;
                 continue;
             }
-            send(input.get_mut(), "DATA")?;
             input.get_mut().write_all(&buf)?;
             input.get_mut().flush()?;
         } else if request.starts_with("CHECK ") || request.starts_with("RETIRE ") {

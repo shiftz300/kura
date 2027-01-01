@@ -314,8 +314,12 @@ def stale_index():
         before = receipt.read_bytes()
         node, _, digest, key = before.decode().split()
         assert digest.startswith("b3:")
-        assert node == (base / "flash/.kura-id").read_text().strip()
-        physical = base / "flash" / key
+        # Earlier I/O tests update the learned rates. Locate the exact
+        # committed version even if placement moved to the other volume.
+        volumes = [base / "flash", base / "disk"]
+        selected, = [v for v in volumes if (v / ".kura-id").read_text().strip() == node]
+        physical = selected / key
+        assert [v / key for v in volumes if (v / key).exists()] == [physical]
         assert physical.read_bytes() == data
         # Same length, same mtime, different block from the next write.
         st = physical.stat()
@@ -397,6 +401,108 @@ def reconnect():
         nodes.write_text(previous)
 
 
+def interleaved_ranges():
+    """Exercise real loopback TLS with queued reads and a sparse local edit."""
+    from contextlib import ExitStack
+    nodes = catalog / "nodes"
+    original = nodes.read_text()
+    root = base / "read-server"
+    volume = run("init", root)
+    client = base / "reader-id"
+    server = base / "source-id"
+    run("identity", client)
+    run("identity", server)
+    peer = base / "reader-peer.der"
+    cert = (server / "cert.der").read_bytes()
+    peer.write_bytes(cert)
+    stored = [bytearray(os.urandom((2 << 20) + i * 37)) for i in range(9)]
+    paths = [base / f"voice-{n}" for n in range(len(stored))]
+    for path, body in zip(paths, stored):
+        path.write_bytes(body)
+    nodes.write_text(f"{volume} hdd 60MB/s 0 - - - {root}\n")
+    run("put", "--blake3", catalog, "90MB/s", *paths)
+    paths = [mount / p.name for p in paths]
+
+    def listen(addr):
+        proc = subprocess.Popen([kura, "listen", root, addr, server, client / "cert.der"],
+                                stdout=subprocess.PIPE, text=True)
+        hello = proc.stdout.readline().split()
+        assert len(hello) == 3 and hello[0] == "LISTEN" and hello[2] == volume
+        return proc, hello[1]
+
+    def connections():
+        # One accept loop and one thread per authenticated session.
+        return len(list(Path(f"/proc/{listener.pid}/task").iterdir())) - 1
+
+    def cycle(streams, begin, end, step):
+        for at in range(begin, end, step):
+            for i, f in enumerate(streams):
+                chunk = min(step, end-at)
+                assert os.pread(f.fileno(), chunk, at) == stored[i][at:at+chunk]
+
+    listener, addr = listen("127.0.0.1:0")
+    try:
+        nodes.write_text(f"{volume} hdd 60MB/s 0 - tls://{addr} {client} {peer}\n")
+        with mounted(0) as proc:
+            assert paths[0].read_bytes() == stored[0]
+            assert connections() == 1
+            with ExitStack() as stack:
+                streams = [stack.enter_context(p.open("r+b", buffering=0)) for p in paths[:8]]
+                cycle(streams, 0, 192 << 10, 24 << 10)
+                wait_for(lambda: connections() == 2, proc)
+                # Consume a different stream first. All eight pending
+                # replies have the same size but contain different bytes.
+                for i in reversed(range(8)):
+                    start = 192 << 10
+                    assert os.pread(streams[i].fileno(), 65536, start) == stored[i][start:start+65536]
+                cycle(streams, 256 << 10, 711123, 8191)
+                f = streams[0]
+                edit = os.urandom(9131)
+                at = 714234
+                assert os.pwrite(f.fileno(), edit, at) == len(edit)
+                stored[0][at:at+len(edit)] = edit
+                cycle(streams, 711123, 848292, 17123)
+                end = 851029
+                f.truncate(end)
+                f.truncate(end+131072)
+                stored[0] = stored[0][:end] + bytearray(131072)
+                cycle([f], 848292, len(stored[0]), 8193)
+                os.fsync(f.fileno())
+                assert os.pread(f.fileno(), len(stored[0]), 0) == stored[0]
+                # A ninth version evicts a slot without invalidating other files.
+                assert paths[8].read_bytes() == stored[8]
+                cycle(streams, 0, 64000, 13999)
+            wait_for(lambda: connections() == 1, proc)
+        with mounted(0) as proc, ExitStack() as stack:
+            handles = [stack.enter_context(p.open("rb", buffering=0)) for p in paths[:3]]
+            cycle(handles, 0, 192 << 10, 24 << 10)
+            wait_for(lambda: connections() == 2, proc)
+            listener.terminate()
+            listener.wait(timeout=10)
+            listener, _ = listen(addr)
+            cycle(handles, 192 << 10, len(stored[0]), 24 << 10)
+            wait_for(lambda: connections() >= 1, proc)
+        with mounted(0), ExitStack() as stack:
+            # An established stream remains usable if the optional second
+            # connection cannot open. Do not fall back to an untrusted peer.
+            peer.unlink()
+            try:
+                streams = [stack.enter_context(p.open("rb", buffering=0)) for p in paths[:3]]
+                cycle(streams, 0, len(stored[0]), 24 << 10)
+                assert connections() == 1
+            finally:
+                peer.write_bytes(cert)
+        for i, path in enumerate(paths):
+            dest = base / ("verified-" + path.name)
+            run("get", catalog, path.name, dest)
+            assert dest.read_bytes() == stored[i]
+        print("interleaved ranges, seek, overlay, reconnect and one-link fallback OK")
+    finally:
+        listener.terminate()
+        listener.wait(timeout=10)
+        nodes.write_text(original)
+
+
 def isolation():
     flash = base / "flash"
     (catalog / "nodes").write_text((catalog / "nodes").read_text().splitlines()[0] + "\n")
@@ -450,6 +556,7 @@ try:
     stress()
     stale_index()
     reconnect()
+    interleaved_ranges()
     isolation()
 finally:
     if not mount.is_mount():

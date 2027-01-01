@@ -230,6 +230,7 @@ if __name__ == "__main__":
     exercise(kura, slow_flash=True)
     exercise(kura, queued=0)
     exercise(kura, queued=96)
+    exercise(kura, queued=513)
     limited_files(kura, 1, 64)
     limited_files(kura, 4, 32)
     read_windows(kura)

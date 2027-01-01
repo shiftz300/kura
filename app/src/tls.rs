@@ -98,6 +98,7 @@ pub fn connect(
     peer: &Path,
     id: u64,
     op: &str,
+    timeout: Option<Duration>,
 ) -> io::Result<Channel> {
     let (chain, key) = credentials(identity)?;
     let peer = certificate(peer)?;
@@ -107,8 +108,12 @@ pub fn connect(
         .with_root_certificates(trust(&peer)?)
         .with_client_auth_cert(chain, key)
         .map_err(io::Error::other)?;
-    let mut socket = TcpStream::connect_timeout(&addr, HANDSHAKE)?;
+    let mut socket = TcpStream::connect_timeout(&addr, timeout.unwrap_or(HANDSHAKE))?;
     configure(&socket)?;
+    if timeout.is_some() {
+        socket.set_read_timeout(timeout)?;
+        socket.set_write_timeout(timeout)?;
+    }
     let mut conn = ClientConnection::new(Arc::new(cfg), ServerName::try_from(NAME).unwrap())
         .map_err(io::Error::other)?;
     conn.complete_io(&mut socket)?;
@@ -116,7 +121,7 @@ pub fn connect(
         conn.peer_certificates().and_then(|c| c.first()) == Some(&peer),
         "unexpected server certificate",
     )?;
-    socket.set_read_timeout(Some(Duration::from_secs(120)))?;
+    socket.set_read_timeout(Some(timeout.unwrap_or(Duration::from_secs(120))))?;
     let mut stream = channel(StreamOwned::new(conn, socket));
     send(stream.get_mut(), &format!("{op} {id}"))?;
     Ok(stream)

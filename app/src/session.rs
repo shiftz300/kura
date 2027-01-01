@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone)]
@@ -250,14 +250,14 @@ impl Target {
     }
 
     pub fn connect(&self) -> io::Result<Session> {
-        self.start("serve")
+        self.start("serve", None)
     }
 
     pub fn shared(&self) -> io::Result<Session> {
-        self.start("serve-shared")
+        self.start("serve-shared", None)
     }
 
-    fn open(&self, op: &str) -> io::Result<(Channel, Option<Reap>)> {
+    fn open(&self, op: &str, timeout: Option<Duration>) -> io::Result<(Channel, Option<Reap>)> {
         let (mut cmd, root) = match &self.endpoint {
             Endpoint::Tls {
                 addr,
@@ -265,7 +265,7 @@ impl Target {
                 peer,
             } => {
                 return Ok((
-                    crate::tls::connect(*addr, identity, peer, self.id, op)?,
+                    crate::tls::connect(*addr, identity, peer, self.id, op, timeout)?,
                     None,
                 ));
             }
@@ -310,8 +310,8 @@ impl Target {
         ));
         Ok((io, Some(Reap(child))))
     }
-    fn start(&self, op: &str) -> io::Result<Session> {
-        let (channel, reap) = self.open(op)?;
+    fn start(&self, op: &str, timeout: Option<Duration>) -> io::Result<Session> {
+        let (channel, reap) = self.open(op, timeout)?;
         let seed = Profile {
             bytes_per_second: self.speed,
             setup_us: 1_000,
@@ -433,18 +433,51 @@ impl Session {
         expect(&mut self.channel, "OK")
     }
 
+    // Speculation never launches another process or changes the foreground
+    // session's credentials, timeouts, or write allowance.
+    #[cfg(target_os = "linux")]
+    pub fn stream_peer(
+        &self,
+    ) -> Option<(std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<Self>)> {
+        if !self.indexed || !matches!(self.target.endpoint, Endpoint::Tls { .. }) {
+            return None;
+        }
+        let (ready, rx) = std::sync::mpsc::sync_channel(1);
+        let target = self.target.clone();
+        let task = std::thread::Builder::new()
+            .name("kura-read-dial".into())
+            .spawn(move || {
+                if let Ok(peer) = target.start("serve-shared", Some(Duration::from_millis(500))) {
+                    let _ = ready.send(peer);
+                }
+            })
+            .ok()?;
+        Some((task, rx))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn start_range(&mut self, key: &str, offset: u64, len: usize) -> io::Result<()> {
+        name_ok(key)?;
+        check(len <= MIB as usize, "range too large")?;
+        send(
+            self.channel.get_mut(),
+            &format!("READ {offset} {len} {key}"),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn finish_range(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        expect(&mut self.channel, "DATA")?;
+        self.channel.read_exact(buf)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn range(&mut self, key: &str, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        name_ok(key)?;
         self.read_request(|link| {
             let limit = if link.indexed { MIB as usize } else { BLOCK };
             for (i, chunk) in buf.chunks_mut(limit).enumerate() {
-                send(
-                    link.channel.get_mut(),
-                    &format!("READ {} {} {key}", offset + (i * limit) as u64, chunk.len()),
-                )?;
-                expect(&mut link.channel, "DATA")?;
-                link.channel.read_exact(chunk)?;
+                link.start_range(key, offset + (i * limit) as u64, chunk.len())?;
+                link.finish_range(chunk)?;
             }
             Ok(())
         })

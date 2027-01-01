@@ -11,7 +11,8 @@ PLATFORMS = ("linux-x64", "linux-arm64", "windows-x64", "macos-arm64", "macos-x6
 
 DESKTOP_PROGRAMS = ("kura",)
 DESKTOP_DOCS = ("udp-client.md", "object-protocol.md", "pool.md", "lan-routing.md",
-                "validation.md", "results/mac-mixed-pool.csv", "results/mac-mixed-followup.csv")
+                "validation.md", "results/mac-mixed-pool.csv", "results/mac-mixed-followup.csv",
+                "results/interleaved-reads.csv", "results/mac-ordered-import.csv")
 FIRMWARE_DOCS = ("cyd-firmware.md", "node-api.md", "object-protocol.md",
                  "images/cyd-traffic.png", "images/cyd-details.png",
                  "images/cyd-network.png", "images/cyd-keyboard.png")

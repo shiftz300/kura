@@ -377,6 +377,9 @@ fn pack_limit(volumes: usize, writers: usize) -> usize {
 struct ImportQueue<'a> {
     files: VecDeque<(&'a str, u64)>,
     bulk_left: u64,
+    // Number and total size of the small files before the first large one.
+    leading: usize,
+    leading_bytes: u64,
     small_deadline: Option<u64>,
     policy: Policy,
 }
@@ -419,7 +422,32 @@ impl<'a> ImportQueue<'a> {
         self.files.push_back((path, bytes));
         if bytes > self.policy.small_bytes {
             self.bulk_left = self.bulk_left.saturating_add(bytes);
+        } else if self.bulk_left == 0 {
+            self.leading += 1;
+            self.leading_bytes += bytes;
         }
+    }
+
+    fn remove(&mut self, position: usize) -> (&'a str, u64) {
+        let input = self.files.remove(position).unwrap();
+        if input.1 > self.policy.small_bytes {
+            self.bulk_left = self.bulk_left.saturating_sub(input.1);
+        }
+        if position < self.leading {
+            self.leading -= 1;
+            self.leading_bytes -= input.1;
+        } else if position == self.leading {
+            // The first large input just left. Extend the known prefix
+            // without scanning thumbnails that have already been counted.
+            for &(_, size) in self.files.range(position..) {
+                if size > self.policy.small_bytes {
+                    break;
+                }
+                self.leading += 1;
+                self.leading_bytes += size;
+            }
+        }
+        input
     }
 
     fn plan(&mut self, nodes: &[Node], finish: &[u64], now: u64) -> Dispatch {
@@ -442,26 +470,24 @@ impl<'a> ImportQueue<'a> {
         let mut volume = slot(choice.id);
         let mut input = 0;
         if nodes[volume].queue_us != 0 && head <= self.policy.small_bytes {
-            // Wait once per blocked head, keeping small files on flash.
-            // A run of thumbnails may span several upload packs.
-            if self.bulk_left == 0 || nodes.iter().all(|n| n.queue_us != 0) {
+            // Wait once per blocked head, even if a whole directory of
+            // thumbnails precedes the next large file. Keep the earlier
+            // inputs' capacity and budget available on their preferred disk.
+            let busy = nodes[volume];
+            if self.bulk_left == 0
+                || nodes.iter().all(|n| n.queue_us != 0)
+                || self.leading_bytes > busy.available_bytes.min(busy.write_budget_bytes)
+            {
                 return Dispatch::Wait(None);
             }
-            let Some((pos, &(_, bytes))) = self
-                .files
-                .iter()
-                .take(4 * PACK_FILES)
-                .enumerate()
-                .find(|(_, (_, n))| *n > self.policy.small_bytes)
-            else {
-                return Dispatch::Wait(None);
-            };
             let until = *self
                 .small_deadline
                 .get_or_insert_with(|| now.saturating_add(100_000));
             if now < until {
                 return Dispatch::Wait(Some(until));
             }
+            let pos = self.leading;
+            let bytes = self.files[pos].1;
             let Some(next) = route(bytes) else {
                 return Dispatch::Wait(None);
             };
@@ -531,10 +557,7 @@ impl<'a> ImportQueue<'a> {
         if position == 0 {
             self.small_deadline = None;
         }
-        let job = Job::open(self.files.remove(position).unwrap())?;
-        if job.bytes > self.policy.small_bytes {
-            self.bulk_left = self.bulk_left.saturating_sub(job.bytes);
-        }
+        let job = Job::open(self.remove(position))?;
         let mut bytes = job.bytes;
         let mut jobs = vec![job];
         if pack_files > 1 && bytes <= self.policy.small_bytes {
@@ -559,7 +582,7 @@ impl<'a> ImportQueue<'a> {
                     if bytes + n > PACK_BYTES {
                         break;
                     }
-                    let item = Job::open(self.files.remove(skipped).unwrap())?;
+                    let item = Job::open(self.remove(skipped))?;
                     bytes += item.bytes;
                     jobs.push(item);
                 }
@@ -1200,6 +1223,59 @@ mod scheduling {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_long_small_prefix_keeps_its_space_and_budget_during_backfill() {
+        let mut q = ImportQueue::default();
+        for _ in 0..513 {
+            q.push("thumb", 4096);
+        }
+        q.push("large", 12 * MIB);
+        q.push("notes", 512);
+        q.push("movie", 20 * MIB);
+        let mut nodes = volumes();
+        let required = 513 * 4096;
+        for (space, budget) in [(required - 1, required), (required, required - 1)] {
+            nodes[0].available_bytes = space;
+            nodes[0].write_budget_bytes = budget;
+            assert_eq!(q.plan(&nodes, &[0, 0], 0), Dispatch::Wait(None));
+        }
+        nodes[0].available_bytes = required;
+        nodes[0].write_budget_bytes = required;
+        assert_eq!(q.plan(&nodes, &[0, 0], 0), Dispatch::Wait(Some(100_000)));
+        assert!(matches!(
+            q.plan(&nodes, &[0, 0], 100_000),
+            Dispatch::Start {
+                volume: 1,
+                input: 513,
+                ..
+            }
+        ));
+        assert_eq!(q.remove(513), ("large", 12 * MIB));
+        assert_eq!(q.bulk_left, 20 * MIB);
+        assert_eq!((q.leading, q.leading_bytes), (514, required + 512));
+        assert_eq!(q.plan(&nodes, &[0, 0], 100_001), Dispatch::Wait(None));
+        q.remove(0);
+        assert_eq!((q.leading, q.leading_bytes), (513, required + 512 - 4096));
+        assert_eq!(q.files[q.leading].0, "movie");
+    }
+
+    #[test]
+    fn out_of_order_removals_preserve_the_first_bulk_position() {
+        let mut q = ImportQueue::default();
+        for (name, n) in [("a", 1), ("b", 2 * MIB), ("c", 3), ("d", 4 * MIB), ("e", 5)] {
+            q.push(name, n);
+        }
+        // Reserve a larger file first, then take a sidecar beyond the head.
+        q.remove(3);
+        q.remove(2);
+        assert_eq!((q.leading, q.leading_bytes, q.bulk_left), (1, 1, 2 * MIB));
+        q.remove(1);
+        assert_eq!((q.leading, q.leading_bytes, q.bulk_left), (2, 6, 0));
+        q.remove(0);
+        q.remove(0);
+        assert_eq!((q.leading, q.leading_bytes), (0, 0));
     }
 
     #[test]

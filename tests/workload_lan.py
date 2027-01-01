@@ -66,6 +66,13 @@ def manifest(case):
     if case == "bulk":
         return [(f"clip-{i:02}.mov", n*MIB+rng.randrange(4096))
                 for i, n in enumerate([128, 96, 192, 144, 112, 128, 80, 144])]
+    if case == "catalog":
+        # A directory-ordered backup of cached contact sheets and sidecars
+        # before the media originals, as produced by a sorted file walk.
+        rows = [(f"preview-{i:03}.webp", rng.randrange(44*1024, 204*1024)) for i in range(256)]
+        rows.extend((f"rating-{i:03}.json", rng.randrange(512, 8192)) for i in range(256))
+        rows.extend((f"take-{i:02}.mov", rng.randrange(24*MIB, 61*MIB)) for i in range(8))
+        return rows
     if case == "photos":
         # Keep a camera original beside its rendered copy and small sidecars.
         rows = []
@@ -391,7 +398,7 @@ def main():
         p.add_argument(flag, type=rate, default=seed,
                        help="use e.g. 90MB/s with KURA5 or a legacy integer for older builds")
     p.add_argument("--rounds", type=int, default=1)
-    p.add_argument("--cases", nargs="+", choices=("bulk", "project", "photos", "gallery", "small", "video", "source", "duplex", "sustained"),
+    p.add_argument("--cases", nargs="+", choices=("bulk", "project", "photos", "gallery", "catalog", "small", "video", "source", "duplex", "sustained"),
                    default=["bulk","project","small","video"])
     p.add_argument("--sha256", action="store_true")
     p.add_argument("--cold-only", action="store_true")

@@ -14,7 +14,7 @@ import statistics
 import subprocess as sp
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from lan import MIB, node, query
 
 SSH = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5"]
@@ -122,8 +122,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("fast", "fast_parent", "slow", "slow_parent"):
         parser.add_argument(name)
-    parser.add_argument("--only", choices=("compare", "mount", "batch"))
+    parser.add_argument("--only", choices=("compare", "mount", "batch", "tracks"))
+    parser.add_argument("--against", type=Path, help="previous target directory for --only tracks")
+    parser.add_argument("--rounds", type=int, help="passes per mount build for --only tracks")
     a = parser.parse_args()
+    if a.only != "tracks" and (a.against or a.rounds is not None):
+        parser.error("--against and --rounds require --only tracks")
+    if a.rounds is not None and a.rounds < 1:
+        parser.error("expected at least one round")
     with node(a.slow, a.slow_parent) as (worker, remote_dir, vol):
         ip = remote(a.slow, remote_dir, "import os;print(os.environ['SSH_CONNECTION'].split()[2])")
         assert ipaddress.ip_address(ip).is_private, "use a private LAN address"
@@ -134,6 +140,16 @@ def main():
             with node(a.fast, a.fast_parent) as (_, d, fast_id):
                 key = remote(a.fast, d, CREATE, timeout=15)
                 with listening(a.slow, remote_dir, vol, key) as (addr, peer):
+                    if a.only == "tracks":
+                        rounds = a.rounds or 3
+                        with ExitStack() as stack:
+                            prior_client = []
+                            if a.against:
+                                _, old, _ = stack.enter_context(node(a.fast, a.fast_parent, a.against))
+                                prior_client.append(old)
+                            print(remote(a.fast, d, TRACKS, vol, addr, peer, str(rounds),
+                                         *prior_client, timeout=120 + 120*rounds))
+                        return
                     if a.only == "batch":
                         print(remote(a.fast, d, BATCH, fast_id, vol, addr, peer, timeout=240))
                         return
@@ -314,6 +330,97 @@ assert (root/"edited").read_bytes()==data
 assert sorted(x.name for x in (root/"vol").iterdir())==sorted([".kura-id",entry()[3]])
 print("promotion, active-file guard and final export verified")
 """
+
+# The Linux mount reads immutable files from the same TLS volume on every
+# pass. Alternating clients keeps file placement and the worker constant.
+TRACKS = r"""
+from contextlib import ExitStack
+from pathlib import Path
+import hashlib, json, os, random, subprocess as sp, sys, time
+root = Path(sys.argv[1])
+vol, addr, peer, rounds, *previous = sys.argv[2:]
+catalog, mount = root/"tracks", root/"mounted"
+catalog.mkdir()
+mount.mkdir()
+(root/"peer.der").write_bytes(bytes.fromhex(peer))
+(catalog/"nodes").write_text(f"{vol} hdd 40MB/s 512 512 tls://{addr} {root}/client {root}/peer.der\n")
+versions = {"new": root/"kura"}
+if previous:
+    versions["base"] = Path(previous[0])/"kura"
+
+rng = random.Random(679)
+names = [f"track-{i}.wav" for i in range(8)] + ["video.mov"]
+sizes = [(8 << 20) + 37] * 8 + [(64 << 20) + 37]
+hashes = {}
+for name, size in zip(names, sizes):
+    digest = hashlib.sha256()
+    with (root/name).open("xb") as f:
+        for pos in range(0, size, 1 << 20):
+            data = rng.randbytes(min(1 << 20, size - pos))
+            digest.update(data)
+            f.write(data)
+    hashes[name] = digest.digest()
+sp.check_output([root/"kura", "put", "--blake3", catalog, "115MB/s", *names],
+                cwd=root, timeout=90)
+for name in names:
+    (root/name).unlink()
+
+def read_files(selection, size, chunk):
+    with ExitStack() as stack:
+        files = [stack.enter_context((mount/x).open("rb", buffering=0)) for x in selection]
+        digests = [hashlib.sha256() for _ in files]
+        waits = []
+        start = time.monotonic()
+        for pos in range(0, size, chunk):
+            t = time.monotonic()
+            for f, digest in zip(files, digests):
+                block = f.read(chunk)
+                assert len(block) == min(size-pos, chunk)
+                digest.update(block)
+            waits.append((time.monotonic()-t)*1000)
+        elapsed = time.monotonic()-start
+        assert [d.digest() for d in digests] == [hashes[n] for n in selection]
+        waits.sort()
+        total = len(files)*size
+        return dict(tracks=len(files), chunk=chunk, bytes=total, seconds=round(elapsed, 5),
+                    MB_s=round(total/elapsed/1e6, 2),
+                    round_p95_ms=round(waits[(len(waits)*95-1)//100], 3),
+                    round_p99_ms=round(waits[(len(waits)*99-1)//100], 3),
+                    round_max_ms=round(waits[-1], 3))
+
+for trial in range(int(rounds)):
+    order = list(versions)
+    if trial % 2 == 0:
+        order.reverse()
+    for label in order:
+        p = sp.Popen([versions[label], "mount", catalog, mount, "--interval-secs=0"])
+        try:
+            for _ in range(200):
+                if mount.is_mount():
+                    break
+                assert p.poll() is None
+                time.sleep(.05)
+            else:
+                raise TimeoutError("mount failed")
+            # Warm the server cache outside the timed interval.
+            for name, size in zip(names, sizes):
+                read_files([name], size, 1 << 20)
+            for n, chunk in [(1, 128 << 10), (2, 4096), (4, 24 << 10), (8, 24 << 10)]:
+                result = read_files(names[:n], sizes[0], chunk)
+                print(json.dumps(dict(build=label, trial=trial, **result)), flush=True)
+            result = read_files(names[-1:], sizes[-1], 128 << 10)
+            print(json.dumps(dict(build=label, trial=trial, **result)), flush=True)
+            stats = Path(f"/proc/{p.pid}/status").read_text().splitlines()
+            peak = next(int(x.split()[1]) for x in stats if x.startswith("VmHWM:"))
+            print(label, trial, "mount peak RSS MB", round(peak*1024/1e6, 2))
+        finally:
+            if mount.is_mount():
+                sp.run(["fusermount3", "-u", mount], check=True, timeout=10)
+            if p.wait(timeout=20):
+                raise RuntimeError("mount did not exit cleanly")
+print("interleaved reads verified")
+"""
+
 
 if __name__ == "__main__":
     main()

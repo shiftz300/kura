@@ -71,7 +71,15 @@ fusermount3 -u "$D/mnt"
 
 挂载点必须为空并与协调目录、存储卷分开。只向挂载用户开放，文件权限为 0600，目录为 0700。支持多级目录、随机读写、截断、同步、重命名和删除。打开中的文件及其父目录拒绝重命名和删除。当前没有硬链接、符号链接、扩展属性、完整权限管理或多主写入。
 
-读请求按范围返回，不逐段校验整文件摘要。连续读使用一个挂载范围内共享的预读窗口，最多 1 MiB。随机跳转时按需取数，切换版本和关闭文件时使旧窗口失效。连接断开后，范围读和未返回数据的读请求可向同一个卷重新认证并重试一次，保留该会话的写入余额。不会向其他卷重放提交。普通文件的实际名称可能是 `kura-` 加随机 ID，逻辑名称由协调目录保存。不要手工移动或修改受管文件。
+### 连续读取
+
+Linux 挂载端按卷 ID、文件标识、长度和摘要区分版本。挂载端最多保留 8 个版本的窗口。单个活跃文件最多预读 1 MiB，多文件交替访问时，新分配的窗口每个最多 128 KiB。窗口之外的请求可以复用已经读到的前半段。随机跳转按需读取。提交新版本和最后一个句柄关闭时清除旧窗口。未提交的稀疏编辑始终覆盖基础版本的缓存，截断后扩展出来的部分读为零。
+
+使用 `tls://` 节点时，确认连续读取后，挂载进程可以建立一条额外的双向认证连接。只有单个窗口时，至少还有 8 MiB 待读才尝试建连。存在多个窗口时，这个门槛是 256 KiB。握手在临时线程内完成，期间仍使用主连接。每次挂载最多一条预读连接，计入监听端的 8 个连接限额。每个窗口最多提前请求一段，按序接收。关闭最后一个相关文件时释放连接。本地卷和 SSH 节点只使用已有的工作会话。
+
+预读连接只发送 `READ`。若读取次序发生变化、范围不匹配、预读超时或读到不完整的响应，挂载端丢弃无法使用的预读结果，按实际请求从主连接读取。预读使用 500 毫秒的套接字操作超时。取消后至少两秒再尝试建立预读连接。主连接断开后，尚未返回给应用的读取可以向同一个卷重新认证并重试一次，保留已有写入余额。不会向其他卷重放提交。
+
+范围读取不逐段校验整文件摘要。需要完整核对时使用 `kura get`。普通文件的实际名称可能是 `kura-` 加随机 ID，逻辑名称由协调目录保存。不要手工移动或修改受管文件。
 
 ### 局部编辑
 
@@ -161,7 +169,7 @@ ssh nas-a /opt/kura/kura init /data/kura-volume
 
 ### 多文件读写
 
-- 小文件优先等候可用的 SSD。若第一项正在等待 SSD，调度器会在前 128 个输入中寻找首个大文件。等候 100 毫秒后，若有合适的空闲卷，可先传这个大文件。其他卷完成写入不会重置首个小文件的等待时间。
+- 小文件优先等候可用的 SSD。调度器记录队首连续小文件的数量、合计长度和后面首个大文件的位置。小文件等待 100 毫秒后，若所选卷仍有空间和写入预算容纳前面所有小文件，可让合适的空闲卷先接收后面的大文件。即使有几百张预览图排在前面，也不必反复扫描这批输入。其他卷完成写入不会重置首个小文件的等待时间。
 - 大文件有时会等待较快的卷。若该卷超过预计完成时间，调度器最多再等这块卷原本能节省的时间，然后重新检查空闲卷的容量、写入预算、可写状态及同步能力。只有尚未开始的文件可以换卷。已经传输中的文件会留在原连接等待结果。
 - SSD 忙碌、HDD 已分到一个大文件时，调度器会在后续 32 项中寻找一个至少两倍大的输入。该文件不能超过剩余大文件总字节数的三分之一，按原选址策略也必须落到同一块 HDD。仅在 HDD 剩余空间和写入预算都能容纳全部未分配的大文件时才调整次序。
 - KURA5 将小文件分组合并确认。单个文件不超过 1 MiB，每组最多 32 个且合计不超过 4 MiB。HDD 仅合并相邻小文件。SSD 可在前 64 项内把较小的文件一起传输，如缩略图和编辑记录，即使中间夹着大文件。计算该组大小时会为越过的输入预留空间和写入预算。每个文件独立校验、同步和记录。若物理文件名冲突，在发送任何内容前回到逐文件处理。
@@ -187,11 +195,12 @@ ssh nas-a /opt/kura/kura init /data/kura-volume
 - `python3 tests/migration_crash.py target/release/kura` 在两个临时目录运行实际工作进程。测试脚本只给被测命令提供本地 SSH 替身，分别在目标提交前、目标回读前和旧数据清理前暂停通信并终止协调进程。随后重启，核对剩余份数与 SHA-256。
 - `python3 tests/lan.py SSD_HOST SSD_PARENT HDD_HOST HDD_PARENT` 在已配置 SSH 的两台 Linux 主机上使用独立临时子目录。需要两台机器的 SSH 别名、Python 3、findmnt、可写父目录，以及本地 `target/release/kura` 和 `target/<架构>-unknown-linux-musl/release/kura`。请为每个测试卷留出至少 1 GiB 空间。脚本只向临时子目录传入本次构建，退出时清理。
 - `python3 tests/pack_crash.py target/release/kura` 验证传输损坏、源文件改变、提交前中断、发布时第二个文件发生冲突及提交后丢失确认。
-- `python3 tests/pipeline.py target/release/kura` 分别延迟 SSD 和 HDD 提交，验证另一卷仍能继续接收合适的文件。覆盖 SSD 延迟且仍有 96 个小文件在排队的情况，还会检查低文件描述符限额、跨六卷导出的连接数及终端显示的 MB/s。
+- `python3 tests/pipeline.py target/release/kura` 分别延迟 SSD 和 HDD 提交，验证另一卷仍能继续接收合适的文件。覆盖 SSD 延迟且有 0、96、513 个小文件在排队的情况，还会检查低文件描述符限额、跨六卷导出的连接数及终端显示的 MB/s。
 - `python3 tests/lan.py SSD_HOST SSD_PARENT HDD_HOST HDD_PARENT --compare-build PREVIOUS_TARGET` 用同一组旧版存储端交替测新旧协调端。旧构建目录需有与当前 `target/` 相同的三种可执行文件布局。
 - `python3 tests/native_lan.py SSD_HOST SSD_PARENT HDD_HOST HDD_PARENT` 通过 SSH 准备临时身份和卷，在 HDD 主机的内网地址上短时监听。先对比 SSH 和 TLS，再在 SSD 主机以普通用户挂载，验证冷迁移、热文件回迁和最终单份内容。可用 `--only compare` 或 `--only mount` 单独运行。单独指定 `--only batch` 会在 SSD 主机上交替测默认导入和 BLAKE3 批量导入，需要 SSD 目录至少 3 GiB 可用空间和 `/dev/shm` 至少 512 MiB 可用空间用于回读。两台主机需能直接通信，SSD 主机需具备 FUSE。
 - 在 Mac 上对两台 Linux 测试节点运行 `python3 tests/lan_bandwidth.py SSD_HOST HDD_HOST --seconds 7 --rounds 3`，分别测单路、双机并行和每台两个 TCP 流的有效吞吐。若 SSD 主机不接收入站连接，可追加 `--connect-from SSD_HOST`，让其从同一个 SSH 会话内主动发起测速连接。该选项只影响 TCP 参考测试。
+- `python3 tests/native_lan.py SSD_HOST SSD_PARENT HDD_HOST HDD_PARENT --only tracks --against PREVIOUS_TARGET --rounds 4` 在 SSD 主机上交替挂载两个版本，读取同一 HDD 上的文件。可省略 `--against PREVIOUS_TARGET` 单测当前构建。对照时只切换挂载程序，HDD 主机始终运行本版 TLS 服务。先完整读取文件预热，再逐轮读取每个打开文件的一段，核对 SHA-256，记录吞吐和每轮读完这些片段的耗时。
 - `python3 tests/workload_lan.py SSD_HOST SSD_PARENT HDD_HOST HDD_PARENT --cases bulk project --rounds 3 --reference-seconds 7 --connect-from SSD_HOST --summary` 使用 Mac 作为存储客户端，默认通过 SSH 访问 SSD，通过双向 TLS 访问 HDD。每轮都执行实际上传、同步、导出和独立的内容核对。首次读前只对测试文件请求释放页缓存。默认还测第二次读取。`--summary` 在每组结束后按 MB/s 显示中位数，有网络参考时还会显示同方向的占比。可用 `--cold-only` 跳过第二次读取，追加 `--against PREVIOUS_TARGET` 交替运行两份构建，追加 `--detail` 记录各尺寸的传输与同步时间。
 - 默认入口和两卷的初速沿用旧版可识别的整数。仅测试 KURA5 时可指定 `--ingress 115MB/s --fast-rate 95MB/s --slow-rate 40MB/s`。
-- 可选负载有 `video`、`bulk`、`project`、`photos`、`gallery`、`source`、`small`、`duplex` 和 `sustained`。`photos` 生成 20 组原片、成片、编辑记录和缩略图大小的样本。`gallery` 模拟 96 张导出图片及配套的预览图和编辑记录。使用 `--detail` 还可以查看每卷的提交次数及参与分组的文件数。`source` 需要包含提交 `9583adf` 的仓库，用其 225 个文件的大小生成测试内容。`duplex` 要求节点支持导入期间读取。`sustained` 每轮约 3.46 GB，Mac 可用 `--interface en0` 另外采集网卡计数。两端需有足够临时空间，脚本会先做检查。测速时请避免其他大流量任务。状态输出可能包含本机别名与临时路径，分享结果时只选用 JSON 数据行。
+- 可选负载有 `video`、`bulk`、`project`、`photos`、`gallery`、`catalog`、`source`、`small`、`duplex` 和 `sustained`。`photos` 生成 20 组原片、成片、编辑记录和缩略图大小的样本。`gallery` 模拟 96 张导出图片及配套的预览图和编辑记录。`catalog` 将 256 张预览图和 256 份编辑记录排在 8 段大素材前面。使用 `--detail` 还可以查看每卷的提交次数及参与分组的文件数。`source` 需要包含提交 `9583adf` 的仓库，用其 225 个文件的大小生成测试内容。`duplex` 要求节点支持导入期间读取。`sustained` 每轮约 3.46 GB，Mac 可用 `--interface en0` 另外采集网卡计数。两端需有足够临时空间，脚本会先做检查。测速时请避免其他大流量任务。状态输出可能包含本机别名与临时路径，分享结果时只选用 JSON 数据行。
 - 详见[验证记录](validation.md)。这些测试不执行物理断电或拔盘。
