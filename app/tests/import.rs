@@ -77,7 +77,10 @@ impl Pool {
     }
     fn verify(&self, name: &str, node: &str) {
         let expected = fs::read(self.path(name)).unwrap();
-        assert_eq!(fs::read(self.path(node).join(name)).unwrap(), expected);
+        let stored = self.path(node).join(name);
+        let contents =
+            fs::read(&stored).unwrap_or_else(|err| panic!("{}: {err}", stored.display()));
+        assert_eq!(contents, expected);
         let output = format!("out-{name}");
         success(self.cmd(&["get", ".", name, &output]));
         assert_eq!(fs::read(self.path(&output)).unwrap(), expected);
@@ -89,20 +92,16 @@ impl Pool {
 fn batch_round_trip_and_restart() {
     let p = Pool::new();
     p.write("small file", b"hello");
-    p.write("large", vec![17; (4 << 20) + 71]);
+    // At 90 MiB/s, 4 MiB is right on the 20% preference boundary after
+    // learning the first SSD commit. Exercise that boundary with fixed
+    // costs in placement.rs and keep this real I/O test unambiguous.
+    p.write("large", vec![17; (8 << 20) + 71]);
     p.write("empty", []);
     let result = success(p.cmd(&["put", ".", "90", "small file", "large", "empty"]));
     assert_eq!(result.lines().count(), 3);
     p.verify("small file", "flash");
     p.verify("large", "disk");
-    p.verify(
-        "empty",
-        if p.path("flash/empty").exists() {
-            "flash"
-        } else {
-            "disk"
-        },
-    );
+    p.verify("empty", "flash");
     assert_eq!(fs::read_dir(p.path("pending")).unwrap().count(), 0);
     p.write("small file", b"later");
     p.fail(&["put", ".", "90", "small file"]);

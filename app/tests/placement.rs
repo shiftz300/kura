@@ -68,6 +68,34 @@ fn big_files_spare_flash_when_the_ingress_is_the_bottleneck() {
 }
 
 #[test]
+fn learned_commit_time_can_flip_a_borderline_bulk_choice() {
+    let mut nodes = pool();
+    nodes[0].profile = Profile {
+        bytes_per_second: 90 * MIB,
+        setup_us: 1_000,
+        sync_us: Some(1_000),
+    };
+    nodes[1].profile.sync_us = Some(10_000);
+    let pick = |nodes: &[Node], bytes| {
+        let request = Write {
+            bytes,
+            sync: true,
+            hint: Hint::Auto,
+        };
+        Policy::default()
+            .choose_batch(nodes, 99, request, bytes)
+            .unwrap()
+            .medium
+    };
+    let borderline = 4 * MIB + 71;
+    assert_eq!(pick(&nodes, borderline), Medium::Hdd);
+    nodes[0].profile.observe_setup(20);
+    nodes[0].profile.observe_sync(80);
+    assert_eq!(pick(&nodes, borderline), Medium::Ssd);
+    assert_eq!(pick(&nodes, 8 * MIB + 71), Medium::Hdd);
+}
+
+#[test]
 fn queue_pressure_changes_the_next_placement() {
     let mut nodes = pool();
     nodes[0].queue_us = 2_500;
