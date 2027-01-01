@@ -1,7 +1,7 @@
 use kura_client::object::{ObjectClient, ObjectInfo, VerifiedObject};
-use std::{env, io, net::ToSocketAddrs, path::PathBuf, process::ExitCode};
+use std::{env, io, net::ToSocketAddrs, path::PathBuf};
 
-const USAGE: &str = "kura-object HOST:PORT stat KEY\nkura-object HOST:PORT get KEY NEW_FILE\nkura-object HOST:PORT put KEY INPUT\nKURA_OBJECT_KEY must contain the 64 hexadecimal digits issued by the node over USB.";
+const USAGE: &str = "kura object HOST:PORT stat KEY\nkura object HOST:PORT get KEY NEW_FILE\nkura object HOST:PORT put KEY INPUT\nKURA_OBJECT_KEY must contain the 64 hexadecimal digits issued by the node over USB.";
 fn metadata(info: ObjectInfo) {
     print!(
         "generation={} bytes={} crc32={:08x}",
@@ -15,8 +15,8 @@ fn verified(object: VerifiedObject) {
         print!("{b:02x}");
     }
 }
-fn run() -> io::Result<()> {
-    let mut args = env::args_os().skip(1);
+pub fn run() -> io::Result<()> {
+    let mut args = env::args_os().skip(2);
     let address = args
         .next()
         .and_then(|a| a.into_string().ok())
@@ -70,13 +70,4 @@ fn run() -> io::Result<()> {
     };
     println!(" retries={}", peer.retries());
     Ok(())
-}
-fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("kura-object: {e}");
-            ExitCode::FAILURE
-        }
-    }
 }

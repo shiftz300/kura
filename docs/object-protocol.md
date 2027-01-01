@@ -40,6 +40,6 @@ FM‑1 继续通过 UDP 9042 收发 KOW1 包。支持 HTTP 的 CYD 节点在同�
 
 网页通过 `OPTIONS` 预检后可在局域网内直接访问节点。浏览器可能要求授予本地网络访问权限。KOW1 为消息提供认证，HTTP 上传输的文件内容为明文。
 
-`/KURA/objects` 保存普通 KOW1 对象。FM‑1 的 `fm1i-<id>`、`fm1c-<id>`、`fm1p-<id>` 分别是镜像、封面和配置，对应 `/KURA/firmware/<id>/` 下的 `image`、`cover` 和 `profile` 两个事务槽位（`.a`、`.b`）。槽位包含 Kura 的代号、校验和与内容，经 `kura-object get` 导出得到原始文件。
+`/KURA/objects` 保存普通 KOW1 对象。FM‑1 的 `fm1i-<id>`、`fm1c-<id>`、`fm1p-<id>` 分别是镜像、封面和配置，对应 `/KURA/firmware/<id>/` 下的 `image`、`cover` 和 `profile` 两个事务槽位（`.a`、`.b`）。槽位包含 Kura 的代号、校验和与内容，经 `kura object get` 导出得到原始文件。
 
-无线安装可将配套 XIP 区存入 `fm1x-<id>`，对应同目录中的 `xip.a` 或 `xip.b`。取出原始 XIP 区可使用 `kura-object get`。将文件保存到 SD 卡和将 XIP 区写入 FM‑1 闪存是两个独立步骤。
+无线安装可将配套 XIP 区存入 `fm1x-<id>`，对应同目录中的 `xip.a` 或 `xip.b`。取出原始 XIP 区可使用 `kura object get`。将文件保存到 SD 卡和将 XIP 区写入 FM‑1 闪存是两个独立步骤。

@@ -1,0 +1,322 @@
+"""Linux FUSE integration test. Two temporary volumes, no root or system services."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+
+kura = Path(sys.argv[1]).resolve()
+base = Path(tempfile.mkdtemp(prefix="kura-fuse-"))
+catalog, mount = base / "catalog", base / "mnt"
+catalog.mkdir()
+mount.mkdir()
+
+
+def run(*args):
+    return subprocess.check_output([kura, *args], text=True, timeout=20).strip()
+
+
+def wait_for(test, process):
+    for _ in range(100):
+        if process.poll() is not None:
+            raise RuntimeError(f"mount exited {process.returncode}")
+        if test():
+            return
+        time.sleep(0.1)
+    raise TimeoutError("FUSE condition not met")
+
+
+@contextmanager
+def mounted(interval):
+    proc = subprocess.Popen([kura, "mount", catalog, mount, "--cold-secs=0",
+                             "--min-mib=1", f"--interval-secs={interval}"])
+    try:
+        wait_for(mount.is_mount, proc)
+        print("mounted", proc.pid, flush=True)
+        yield proc
+    finally:
+        if mount.is_mount():
+            subprocess.run(["fusermount3", "-u", mount], check=True, timeout=10)
+        if proc.wait(timeout=15):
+            raise RuntimeError("unclean mount exit")
+
+
+def exercise():
+    flash, disk = base / "flash", base / "disk"
+    s = run("init", flash)
+    h = run("init", disk)
+    (catalog / "nodes").write_text(f"{s} ssd 300 0 - - - {flash}\n{h} hdd 8 0 - - - {disk}\n")
+    payload = os.urandom(2 * 1024 * 1024 + 13)
+    legacy = base / "legacy"
+    legacy.write_text("old")
+    run("put", catalog, "90", legacy)
+    with mounted(0):
+        assert (mount / "legacy").read_text() == "old"
+        folder = mount / "nested"
+        folder.mkdir()
+        (mount / "legacy").rename(folder / "moved")
+        assert (folder / "moved").read_text() == "old"
+        path = folder / "测试 file"
+        with path.open("w+b", buffering=0) as f:
+            f.write(b"abcdef")
+            os.fsync(f.fileno())
+            f.seek(2)
+            f.write(b"XYZ")
+            f.truncate(5)
+            f.seek(0)
+            assert f.read() == b"abXYZ"
+        assert path.read_bytes() == b"abXYZ"
+        assert sorted(x.name for x in folder.iterdir()) == ["moved", "测试 file"]
+        path.replace(folder / "moved")
+        assert (folder / "moved").read_bytes() == b"abXYZ"
+        (folder / "moved").unlink()
+        folder.rmdir()
+        (mount / "large").write_bytes(payload)
+        assert (mount / "large").read_bytes() == payload
+        assert (catalog / "files/large").read_text().split()[0] == s
+    with mounted(1) as proc:
+        receipt = catalog / "files/large"
+        with (mount / "large").open("rb") as f:
+            f.seek(12345)
+            assert f.read(400000) == payload[12345:412345]
+            time.sleep(2.2)
+            assert receipt.read_text().split()[0] == s
+        wait_for(lambda: receipt.read_text().split()[0] == h and not (catalog / "moving").exists(), proc)
+        assert (mount / "large").read_bytes() == payload
+        assert sorted(i.name for i in flash.iterdir()) == [".kura-id"]
+        print("migration + open guard OK", flush=True)
+    run("get", catalog, "large", base / "result")
+    assert (base / "result").read_bytes() == payload
+    assert run("list", catalog).endswith("\tlarge")
+    print("remount + verified export OK")
+
+
+def sample_usage(proc):
+    # Account for all local kura workers in this mount, not unrelated processes.
+    def read_group():
+        pids = {proc.pid}
+        for task in Path(f"/proc/{proc.pid}/task").iterdir():
+            pids.update(map(int, (task / "children").read_text().split()))
+        ticks = 0
+        rss = {}
+        for pid in pids:
+            fields = Path(f"/proc/{pid}/stat").read_text().split()
+            ticks += int(fields[13]) + int(fields[14])
+            rss[pid] = int(fields[23]) * os.sysconf("SC_PAGE_SIZE") // 1024
+        return ticks, rss
+
+    before, start = read_group()
+    t = time.monotonic()
+    time.sleep(5)
+    after, end = read_group()
+    assert set(end) == set(start)
+    cpu = 100 * (after - before) / os.sysconf("SC_CLK_TCK") / (time.monotonic() - t)
+    print("idle 5s RSS KiB", end, "total", sum(end.values()), "one-core CPU %", round(cpu, 3))
+
+
+def random_write_cost():
+    import statistics
+    source = base / "media"
+    data = bytearray(os.urandom(32 * 1024 * 1024))
+    source.write_bytes(data)
+    run("put", catalog, "90", source)
+    times, writes, reads = [], [], []
+    with mounted(0) as proc:
+        def traffic():
+            counts = dict(line.split(": ") for line in Path(f"/proc/{proc.pid}/io").read_text().splitlines())
+            return int(counts["wchar"]), int(counts["rchar"])
+
+        for i in range(5):
+            offset = 3 * 1024 * 1024 * (1+i) + 123
+            patch = os.urandom(4096)
+            data[offset:offset+len(patch)] = patch
+            w0, r0 = traffic()
+            t = time.monotonic()
+            with (mount / "media").open("r+b", buffering=0) as f:
+                f.seek(offset)
+                f.write(patch)
+                os.fsync(f.fileno())
+            times.append(round((time.monotonic()-t)*1000,2))
+            w, r = traffic()
+            writes.append(w-w0)
+            reads.append(r-r0)
+            assert (mount / "media").read_bytes() == data
+        print("32 MiB file, 4 KiB offset write and fsync ms", times, "median", statistics.median(times))
+        print("mount process wchar/rchar median", statistics.median(writes),statistics.median(reads))
+    run("get", catalog, "media", base / "export-media")
+    assert (base / "export-media").read_bytes() == data
+
+
+def edit_overlay():
+    original = base / "overlay"
+    data = bytearray(os.urandom(2 * 1024 * 1024))
+    original.write_bytes(data)
+    run("put", catalog, "90", original)
+    with mounted(0):
+        with (mount / "overlay").open("r+b", buffering=0) as f:
+            def update(off, b):
+                f.seek(off)
+                assert f.write(b) == len(b)
+                data.extend(bytes(max(0, off - len(data))))
+                data[off:off+len(b)] = b
+
+            def verify():
+                f.seek(0)
+                assert f.read() == data
+
+            for pos in [65536, 312, 4096, 60000, 8862, 0, 60001, 1000000]:
+                update(pos, os.urandom(5500))
+            verify()
+            cut = 1024 * 1024 + 300
+            f.truncate(cut)
+            del data[cut:]
+            f.truncate(cut + 12000)
+            data.extend(bytes(12000))
+            update(cut + 54000, b"tail")
+            verify()
+            os.fsync(f.fileno())
+            verify()
+            # Trigger the bounded extent fallback and edit the resulting version.
+            for i in range(1026):
+                update(i * 100, b"x")
+            verify()
+            os.fsync(f.fileno())
+            verify()
+            f.truncate(12345)
+            del data[12345:]
+            os.fsync(f.fileno())
+            verify()
+    run("get", catalog, "overlay", base / "verified-overlay")
+    assert (base / "verified-overlay").read_bytes() == data
+    print("overlaps, shrink/grow, holes, multi-sync and fragmented fallback OK")
+
+
+def stress():
+    import concurrent.futures
+    import random
+    import statistics
+
+    rng = random.Random(20270101)
+    oracle = bytearray()
+    with mounted(0) as proc:
+        path = mount / "edits"
+        path.write_bytes(b"")
+        # Re-open repeatedly so sparse writes, readback and truncation span
+        # many independently published versions.
+        for i in range(48):
+            with path.open("r+b", buffering=0) as f:
+                if i % 5 == 3:
+                    n = rng.randrange(0, 160000)
+                    f.truncate(n)
+                    del oracle[n:]
+                    oracle.extend(bytes(n - len(oracle)))
+                else:
+                    off = rng.randrange(0, 160000)
+                    patch = rng.randbytes(rng.randrange(1, 4096))
+                    f.seek(off)
+                    assert f.write(patch) == len(patch)
+                    oracle.extend(bytes(max(0, off - len(oracle))))
+                    oracle[off:off+len(patch)] = patch
+                os.fsync(f.fileno())
+                f.seek(0)
+                assert f.read() == oracle, i
+            assert path.read_bytes() == oracle, i
+        print("48 random rewrites, holes and truncations OK")
+        folder = mount / "concurrent"
+        folder.mkdir()
+
+        def one(i):
+            data = i.to_bytes(4, "little") * 1024
+            p = folder / str(i)
+            t = time.monotonic()
+            with p.open("xb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            elapsed = 1000 * (time.monotonic() - t)
+            assert p.read_bytes() == data
+            return elapsed
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
+            lat = sorted(workers.map(one, range(128)))
+        assert {x.name for x in folder.iterdir()} == {str(i) for i in range(128)}
+        print("4 clients, 128 x 4KiB create+fsync+close ms p50/p95/p99",
+              [round(v, 2) for v in [statistics.median(lat), lat[121], lat[126]]])
+        for item in list(folder.iterdir()):
+            item.unlink()
+        folder.rmdir()
+        # Two handles must see each other's writes, including after one closes.
+        with path.open("r+b", buffering=0) as a, path.open("r+b", buffering=0) as b:
+            a.write(b"ABC")
+            assert b.read(3) == b"ABC"
+            b.write(b"DEF")
+            os.fsync(b.fileno())
+            assert a.read(3) == b"DEF"
+        oracle[:6] = b"ABCDEF"
+        assert path.read_bytes() == oracle
+        sample_usage(proc)
+    with mounted(0):
+        assert (mount / "edits").read_bytes() == oracle
+        (mount / "edits").unlink()
+    print("shared handles, remount OK")
+
+
+def isolation():
+    flash = base / "flash"
+    (catalog / "nodes").write_text((catalog / "nodes").read_text().splitlines()[0] + "\n")
+    source = base / "source"
+    source.write_bytes(b"original")
+    other = base / "other"
+    other.write_bytes(b"healthy")
+    run("put", catalog, "90", source, other)
+    errors = []
+    with mounted(0):
+        (mount / "source").rename(mount / "renamed")
+        (flash / "source").write_bytes(b"x")
+        try:
+            (mount / "renamed").read_bytes()
+            errors.append("short file returned success")
+        except OSError:
+            pass
+        try:
+            assert (mount / "other").read_bytes() == b"healthy"
+        except OSError as e:
+            errors.append(f"unrelated read failed: {e}")
+        try:
+            with (mount / "renamed").open("r+b", buffering=0) as f:
+                f.write(b"Y")
+            errors.append("edit accepted a damaged base")
+        except OSError:
+            pass
+        try:
+            assert (mount / "other").read_bytes() == b"healthy"
+        except OSError as e:
+            errors.append(f"second unrelated read failed: {e}")
+        (flash / "source").write_bytes(b"original")
+    source.write_bytes(b"replacement")
+    try:
+        run("put", catalog, "90", source)
+        run("get", catalog, "source", base / "new")
+        assert (base / "new").read_bytes() == b"replacement"
+    except subprocess.CalledProcessError:
+        errors.append("original name cannot be reused after rename")
+    run("get", catalog, "renamed", base / "old")
+    assert (base / "old").read_bytes() == b"original"
+    assert not errors, errors
+    print("isolation and name reuse OK")
+
+
+try:
+    exercise()
+    random_write_cost()
+    edit_overlay()
+    stress()
+    isolation()
+finally:
+    if not mount.is_mount():
+        shutil.rmtree(base)
+    else:
+        print(f"volume still mounted at {mount}", file=sys.stderr)

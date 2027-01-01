@@ -90,11 +90,11 @@ fn bench(dir: &Path, cap: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn main() -> io::Result<()> {
-    let mut args = env::args_os().skip(1);
+pub fn run() -> io::Result<()> {
+    let mut args = env::args_os().skip(2);
     let dir = args
         .next()
-        .ok_or_else(|| io::Error::other("usage: kura-probe DIRECTORY [max-call-bytes]"))?;
+        .ok_or_else(|| io::Error::other("usage: kura probe DIRECTORY [max-call-bytes]"))?;
     let cap = args
         .next()
         .unwrap_or_else(|| OsString::from("65536"))

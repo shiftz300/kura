@@ -1,6 +1,17 @@
 # Kura
 
-Kura 是一个面向不同存储设备的 Rust backend。应用打开一个资源，声明访问权限、单次传输预算和可选的延迟目标。backend 与设备适配器协商出当前会话可用的能力，再用实际业务 I/O 分别调整读、写分块。现阶段聚焦已打开资源的 64 位定址读写与显式同步。
+每个平台和架构只需一份 `kura`。同一份 Linux 程序可以管理目录、挂载文件系统、提供存储、迁移文件，也能访问 CYD 和测试本地介质。路由和存储池随程序编译，存储端通过 SSH 按需启动。macOS 支持除 FUSE 挂载外的上述功能，Windows 支持 `fetch`、`object` 和 `probe`。CYD 板上的固件单独构建。
+
+```sh
+cargo build --locked --release -p kura
+target/release/kura --help
+```
+
+## 局域网文件系统预览
+
+按[使用指南](docs/pool.md)创建独立卷和目录索引。Linux 上执行 `kura mount POOL DIRECTORY`，在同一挂载进程内进行选址、性能学习和后台迁移。已有大文件支持增量改写。用 `kura put POOL 90 FILE...` 批量导入，或用 `kura get POOL A ./a B ./b` 复用卷连接提取多个文件。每个文件长期只保留一份，试用时请保留原件。
+
+[路由策略](docs/lan-routing.md) 根据路径吞吐、排队、同步延迟与写入预算选址。运行 `cargo run --locked --release -p kura --example placement` 回放模拟负载。
 
 ## 连接 CYD
 
@@ -11,11 +22,11 @@ Kura 是一个面向不同存储设备的 Rust backend。应用打开一个资�
 | 加入已有 Wi-Fi（STA） | `python3 tools/kura_wifi.py PORT --mode sta` | 在提示处输入 2.4 GHz 网络的 SSID 和口令；电脑保持联网，按工具给出的地址连接。 |
 | CYD 自建热点（AP） | `python3 tools/kura_wifi.py PORT --mode ap` | 加入 `Kura-CYD`，用工具给出的临时 WPA2 口令和节点地址连接。 |
 
-两种模式默认启动对象读写。把 USB 返回的会话密钥通过隐藏输入设置为 `KURA_OBJECT_KEY`，再用 `kura-object HOST:PORT put preset-a ./preset.bin` 上传，或用 `kura-object HOST:PORT get preset-a ./copy.bin` 下载到新文件。会话密钥与 Wi-Fi 口令分别用于认证对象请求和连接网络。[配网与隐藏输入步骤](docs/cyd-firmware.md) · [对象协议](docs/object-protocol.md)
+两种模式默认启动对象读写。把 USB 返回的会话密钥通过隐藏输入设置为 `KURA_OBJECT_KEY`，再用 `kura object HOST:PORT put preset-a ./preset.bin` 上传，或用 `kura object HOST:PORT get preset-a ./copy.bin` 下载到新文件。会话密钥与 Wi-Fi 口令分别用于认证对象请求和连接网络。[配网与隐藏输入步骤](docs/cyd-firmware.md) · [对象协议](docs/object-protocol.md)
 
 FM‑1 固件可以链接无堆分配的 C 对象驱动，在主循环中异步读写 Kura 外存。[固件接入](docs/firmware-storage.md)
 
-若要只读发布卡上的普通文件，可在任一配网命令末尾加 `--file /music/sample.wav`，再用 `kura-fetch HOST:PORT ./sample.wav` 下载。更换模式或文件时加 `--stop-first`，工具会先结束当前服务；也可在串口输入 `stop`。主屏底部显示最新三条文件读写记录。点 **Details** 查看节点详情，点 **Files** 只读浏览 SD 卡的目录和文件名。串口 `stats` 可读取同一份统计。[节点管理 API](docs/node-api.md) · [实板对照](docs/cyd-validation.md) · [各平台包与发布](docs/release.md)
+若要只读发布卡上的普通文件，可在任一配网命令末尾加 `--file /music/sample.wav`，再用 `kura fetch HOST:PORT ./sample.wav` 下载。更换模式或文件时加 `--stop-first`，工具会先结束当前服务；也可在串口输入 `stop`。主屏底部显示最新三条文件读写记录。点 **Details** 查看节点详情，点 **Files** 只读浏览 SD 卡的目录和文件名。串口 `stats` 可读取同一份统计。[节点管理 API](docs/node-api.md) · [实板对照](docs/cyd-validation.md) · [各平台包与发布](docs/release.md)
 
 ## 代码边界
 
@@ -33,10 +44,10 @@ FM‑1 固件可以链接无堆分配的 C 对象驱动，在主循环中异步�
 
 ```sh
 cargo test --locked --workspace --all-features
-cargo run --locked --release --features probe --bin kura-probe -- . 65536
+cargo run --locked --release -p kura -- probe . 65536
 ```
 
-`kura-probe` 在指定目录所在文件系统创建一个独占的 8 MiB 临时文件，流式写入、显式同步，再逐字节验证读取。最后一个参数为单次驱动调用的字节上限。输出包括读写选择、吞吐、128 KiB 应用请求的延迟和单独的同步成本。桌面读数包含操作系统页缓存。[实测与口径](docs/rust-backend.md)
+`kura probe` 在指定目录所在文件系统创建一个独占的 8 MiB 临时文件，流式写入、显式同步，再逐字节验证读取。最后一个参数为单次驱动调用的字节上限。输出包括读写选择、吞吐、128 KiB 应用请求的延迟和单独的同步成本。桌面读数包含操作系统页缓存。[实测与口径](docs/rust-backend.md)
 
 ```rust
 use kura_backend::{Access, Backend, Request, file::FileDevice};

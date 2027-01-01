@@ -4,7 +4,7 @@
 
 | 镜像 | 上电行为 |
 |---|---|
-| `kura-cyd-node.bin` | 启动 FAT32/exFAT 存储节点与状态屏。USB 串口输入 `serve /文件名` 即可发布文件，经 UDP 只读访问。屏幕提供流量、节点详情与只读文件树。`objects` 启动独立的已认证对象读写服务，配合桌面 `kura-object`。 |
+| `kura-cyd-node.bin` | 启动 FAT32/exFAT 存储节点与状态屏。USB 串口输入 `serve /文件名` 即可发布文件，经 UDP 只读访问。屏幕提供流量、节点详情与只读文件树。`objects` 启动独立的已认证对象读写服务，配合桌面 `kura object`。 |
 | `kura-cyd-probe.bin` | Rust 裸机探针，只读原始扇区，在串口输出耗时、分块和 CRC32。正常结束标志为 `sweep=ok`。 |
 
 烧录前备份 Flash 并读取当前分区表。下面命令适用于已有兼容的启动加载器、应用分区位于 `0x10000` 且容量足够的设备。当前测试板的 factory 分区大小为 `0x300000`。空白 Flash 或 OTA 布局需要对应的启动和分区配置。用 Release 附带的 SHA256SUMS 校验下载文件后，只写应用分区。
@@ -67,6 +67,6 @@ read -rs KURA_OBJECT_KEY && export KURA_OBJECT_KEY
 $env:KURA_OBJECT_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Session key' -AsSecureString)).Password
 ```
 
-将 `HOST:PORT` 替换为工具返回的 IP 和端口，上传用 `kura-object HOST:PORT put preset-a ./preset.bin`，下载到新文件用 `kura-object HOST:PORT get preset-a ./copy.bin`。结束服务时通过 USB 串口发送 `stop`，Bash / zsh 执行 `unset KURA_OBJECT_KEY` 或 PowerShell 执行 `Remove-Item Env:KURA_OBJECT_KEY` 清除本次密钥。
+将 `HOST:PORT` 替换为工具返回的 IP 和端口，上传用 `kura object HOST:PORT put preset-a ./preset.bin`，下载到新文件用 `kura object HOST:PORT get preset-a ./copy.bin`。结束服务时通过 USB 串口发送 `stop`，Bash / zsh 执行 `unset KURA_OBJECT_KEY` 或 PowerShell 执行 `Remove-Item Env:KURA_OBJECT_KEY` 清除本次密钥。
 
-如果要发布已有文件，在任一配网命令后加 `--file /music/sample.wav`。已有服务运行时，追加 `--stop-first` 来结束它并切换。再用 `kura-fetch HOST:PORT ./sample.wav` 从板上下载。通过 USB 提示输入凭据，命令历史只记录上述命令。[对象接口](object-protocol.md) · [节点管理 API](node-api.md)
+如果要发布已有文件，在任一配网命令后加 `--file /music/sample.wav`。已有服务运行时，追加 `--stop-first` 来结束它并切换。再用 `kura fetch HOST:PORT ./sample.wav` 从板上下载。通过 USB 提示输入凭据，命令历史只记录上述命令。[对象接口](object-protocol.md) · [节点管理 API](node-api.md)

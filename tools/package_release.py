@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ("linux-x64", "windows-x64", "macos-arm64", "macos-x64", "cyd-esp32")
 
 
-DESKTOP_PROGRAMS = ("kura-fetch", "kura-object", "kura-probe")
+DESKTOP_PROGRAMS = ("kura",)
+DESKTOP_DOCS = ("udp-client.md", "object-protocol.md", "pool.md", "lan-routing.md", "validation.md")
 FIRMWARE_DOCS = ("cyd-firmware.md", "node-api.md", "object-protocol.md",
                  "images/cyd-traffic.png", "images/cyd-details.png",
                  "images/cyd-network.png", "images/cyd-keyboard.png")
@@ -23,7 +24,7 @@ def required_files(platform):
     common = {"LICENSE", "kura_wifi.py", "SHA256SUMS"}
     if platform == "cyd-esp32":
         return common | {"kura-cyd-node.bin", "kura-cyd-probe.bin", *FIRMWARE_DOCS}
-    return common | {"README.txt", "udp-client.md", "object-protocol.md",
+    return common | {"README.txt", *DESKTOP_DOCS,
                      *(program + desktop_suffix(platform) for program in DESKTOP_PROGRAMS)}
 
 
@@ -61,7 +62,7 @@ def package(platform, output):
             name = program + suffix
             entries[name] = (ROOT / "target/release" / name).read_bytes()
             executables.add(name)
-        for doc in ("udp-client.md", "object-protocol.md"):
+        for doc in DESKTOP_DOCS:
             entries[doc] = (ROOT / "docs" / doc).read_bytes()
         login = (
             "$env:KURA_OBJECT_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Session key' -AsSecureString)).Password"
@@ -72,7 +73,8 @@ def package(platform, output):
         logout = "Remove-Item Env:KURA_OBJECT_KEY" if suffix else "unset KURA_OBJECT_KEY"
         prefix = ".\\" if suffix else "./"
         entries["README.txt"] = (
-            f"Kura desktop tools ({platform})\n\n"
+            f"Kura ({platform})\n\n"
+            f"Run {prefix}kura{suffix} --help for commands. See pool.md for Unix storage pools and Linux FUSE.\n\n"
             "Connect the CYD over USB. Replace PORT with its serial port (such as COM3 or\n"
             "/dev/cu.usbserial-1340). Close any serial monitor using that port. In your Python 3\n"
             "environment install the USB helper dependency once:\n"
@@ -87,19 +89,19 @@ def package(platform, output):
             "Store and retrieve an object\n"
             f"  In {shell}, run the next command, paste the 64 hex digits after KURA_OBJECT_KEY= and press Enter.\n"
             f"  {login}\n"
-            f"  {prefix}kura-object{suffix} HOST:PORT put recording input.wav\n"
-            f"  {prefix}kura-object{suffix} HOST:PORT stat recording\n"
-            f"  {prefix}kura-object{suffix} HOST:PORT get recording verified.wav\n"
+            f"  {prefix}kura{suffix} object HOST:PORT put recording input.wav\n"
+            f"  {prefix}kura{suffix} object HOST:PORT stat recording\n"
+            f"  {prefix}kura{suffix} object HOST:PORT get recording verified.wav\n"
             "  The download needs a new local filename. Send stop on USB when finished.\n"
             f"  {logout}\n"
             "  Starting a new object service issues a fresh session key. See object-protocol.md.\n\n"
             "Download a single read-only file from the card\n"
             "  Add --file to either network mode. Use --stop-first to replace an active service:\n"
             f"  {python} kura_wifi.py PORT --mode sta --file /music/sample.wav --stop-first\n"
-            f"  {prefix}kura-fetch{suffix} HOST:PORT sample.wav\n"
+            f"  {prefix}kura{suffix} fetch HOST:PORT sample.wav\n"
             "  See udp-client.md for SHA-256 verification.\n\n"
             f"Benchmark a local directory with a disposable 8 MiB file:\n"
-            f"  {prefix}kura-probe{suffix} . 65536\n"
+            f"  {prefix}kura{suffix} probe . 65536\n"
         ).encode()
     entries["SHA256SUMS"] = sums(entries)
     dest = output / f"kura-{platform}.zip"

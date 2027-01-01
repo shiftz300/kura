@@ -1,0 +1,466 @@
+#![cfg(unix)]
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Write},
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_kura");
+
+struct Pool {
+    dir: TempDir,
+    ssd: String,
+    hdd: String,
+}
+
+fn success(output: Output) -> String {
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+impl Pool {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let init = |name: &str| {
+            success(
+                Command::new(BIN)
+                    .arg("init")
+                    .arg(dir.path().join(name))
+                    .output()
+                    .unwrap(),
+            )
+            .trim()
+            .to_string()
+        };
+        let p = Self {
+            ssd: init("flash"),
+            hdd: init("disk"),
+            dir,
+        };
+        p.configure("-", "-");
+        p
+    }
+
+    fn configure(&self, flash_limit: &str, disk_limit: &str) {
+        self.write(
+            "nodes",
+            format!(
+                "{} ssd 200 0 {} - - {}\n{} hdd 90 0 {} - - {}\n",
+                self.ssd,
+                flash_limit,
+                self.path("flash").display(),
+                self.hdd,
+                disk_limit,
+                self.path("disk").display()
+            ),
+        );
+    }
+
+    fn cmd(&self, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .current_dir(self.dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn fail(&self, args: &[&str]) {
+        let out = self.cmd(args);
+        assert!(!out.status.success(), "{out:?}");
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+    fn write(&self, name: &str, bytes: impl AsRef<[u8]>) {
+        fs::write(self.path(name), bytes).unwrap()
+    }
+    fn verify(&self, name: &str, node: &str) {
+        let expected = fs::read(self.path(name)).unwrap();
+        assert_eq!(fs::read(self.path(node).join(name)).unwrap(), expected);
+        let output = format!("out-{name}");
+        success(self.cmd(&["get", ".", name, &output]));
+        assert_eq!(fs::read(self.path(&output)).unwrap(), expected);
+        self.fail(&["get", ".", name, &output]);
+    }
+}
+
+#[test]
+fn batch_round_trip_and_restart() {
+    let p = Pool::new();
+    p.write("small file", b"hello");
+    p.write("large", vec![17; (4 << 20) + 71]);
+    p.write("empty", []);
+    let result = success(p.cmd(&["put", ".", "90", "small file", "large", "empty"]));
+    assert_eq!(result.lines().count(), 3);
+    p.verify("small file", "flash");
+    p.verify("large", "disk");
+    p.verify(
+        "empty",
+        if p.path("flash/empty").exists() {
+            "flash"
+        } else {
+            "disk"
+        },
+    );
+    assert_eq!(fs::read_dir(p.path("pending")).unwrap().count(), 0);
+    p.write("small file", b"later");
+    p.fail(&["put", ".", "90", "small file"]);
+    assert_eq!(fs::read(p.path("flash/small file")).unwrap(), b"hello");
+}
+
+#[test]
+fn budget_is_reserved_across_the_batch() {
+    let p = Pool::new();
+    p.configure("1", "0");
+    p.write("a", vec![0; 1 << 20]);
+    p.write("b", [1]);
+    p.fail(&["put", ".", "90", "a", "b"]);
+    p.verify("a", "flash");
+    assert!(!p.path("files/b").exists());
+    assert!(!p.path("flash/b").exists());
+    assert!(!p.path("disk/b").exists());
+}
+
+#[test]
+fn locks_and_foreign_data_are_respected() {
+    let p = Pool::new();
+    p.write("a", b"new");
+    p.write("flash/a", b"old");
+    p.fail(&["init", "flash"]);
+    p.fail(&["put", ".", "90", "a"]);
+    assert_eq!(fs::read(p.path("flash/a")).unwrap(), b"old");
+    assert!(!p.path("files/a").exists());
+    let lock = File::open(p.path(".writer")).unwrap();
+    lock.try_lock().unwrap();
+    p.write("b", [9]);
+    p.fail(&["put", ".", "90", "b"]);
+    assert!(!p.path("files/b").exists());
+    // A parallel test may be between fork and exec, briefly retaining
+    // the file description. Release explicitly before starting another writer.
+    lock.unlock().unwrap();
+    drop(lock);
+    let marker = File::open(p.path("flash/.kura-id")).unwrap();
+    marker.try_lock().unwrap();
+    success(p.cmd(&["put", ".", "90", "b"]));
+    marker.unlock().unwrap();
+    drop(marker);
+    p.verify("b", "disk");
+}
+
+#[test]
+fn lost_ack_recovery_is_pinned_and_idempotent_after_link() {
+    let p = Pool::new();
+    p.write("a", "data");
+    success(p.cmd(&["put", ".", "90", "a"]));
+    fs::rename(p.path("files/a"), p.path("pending/a")).unwrap();
+    p.fail(&["get", ".", "a", "copy"]);
+    p.fail(&["put", ".", "90", "a"]);
+    p.write("flash/a", "bad!");
+    p.fail(&["recover", ".", "a"]);
+    assert!(!p.path("files/a").exists());
+    p.write("flash/a", "data");
+    success(p.cmd(&["recover", ".", "a"]));
+    fs::hard_link(p.path("files/a"), p.path("pending/a")).unwrap();
+    success(p.cmd(&["recover", ".", "a"]));
+    assert!(!p.path("pending/a").exists());
+    p.verify("a", "flash");
+}
+
+#[test]
+fn corrupt_read_and_wrong_volume_never_publish() {
+    let p = Pool::new();
+    p.write("asset", "original");
+    success(p.cmd(&["put", ".", "90", "asset"]));
+    p.write("flash/asset", "tampered");
+    p.fail(&["get", ".", "asset", "out"]);
+    assert!(!p.path("out").exists());
+    p.write("flash/asset", "original");
+    p.write("flash/.kura-id", "wrong\n");
+    p.write("disk/asset", "original");
+    p.fail(&["get", ".", "asset", "out"]);
+    assert!(!p.path("out").exists());
+}
+
+#[test]
+fn incomplete_and_uncommitted_streams_are_discarded() {
+    let p = Pool::new();
+    for payload in ["a", "abcd"] {
+        let mut child = Command::new(BIN)
+            .current_dir(p.dir.path())
+            .args(["serve", "flash", &p.ssd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(replies.next().unwrap().unwrap().starts_with("KURA3 "));
+        write!(input, "PUT 4 0 item\n{payload}").unwrap();
+        assert_eq!(replies.next().unwrap().unwrap(), "READY");
+        drop(input);
+        assert!(!child.wait().unwrap().success());
+        assert_eq!(fs::read_dir(p.path("flash")).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn refuses_traversal_duplicate_names_and_remote_shell_tokens() {
+    let p = Pool::new();
+    p.write("a", "data");
+    p.fail(&["put", ".", "90", "a", "./a"]);
+    p.fail(&["get", ".", "../nodes", "out"]);
+    assert!(!p.path("out").exists());
+    for arg in ["PUT 0 0 ../escape", "GET 0 .kura-id", "PUT 0 0 /absolute"] {
+        let mut child = Command::new(BIN)
+            .current_dir(p.dir.path())
+            .args(["serve", "disk", &p.hdd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{arg}").unwrap();
+        assert!(!child.wait().unwrap().success());
+    }
+    assert!(!p.path("escape").exists());
+    p.write("nodes", "1 hdd 80 0 - host /bin/kura;bad /data\n");
+    p.fail(&["status", "."]);
+}
+
+#[test]
+fn list_is_local_and_volume_space_floor_is_enforced() {
+    let p = Pool::new();
+    assert_eq!(success(p.cmd(&["list", "."])), "");
+    p.write(
+        "nodes",
+        format!(
+            "{} ssd 100 1000000000 - - - {}\n",
+            p.ssd,
+            p.path("flash").display()
+        ),
+    );
+    p.write("file", "text");
+    p.fail(&["put", ".", "90", "file"]);
+    p.configure("-", "-");
+    success(p.cmd(&["put", ".", "90", "file"]));
+    fs::rename(p.path("flash"), p.path("detached")).unwrap();
+    let text = success(p.cmd(&["list", "."]));
+    assert!(text.starts_with(&format!("{}\t4\t", p.ssd)) && text.ends_with("\tfile\n"));
+    p.fail(&["get", ".", "file", "out"]);
+}
+
+#[test]
+fn learned_throughput_is_used_after_exit_and_stale_data_is_ignored() {
+    let p = Pool::new();
+    p.write("sample", vec![23; 4 << 20]);
+    p.configure("-", "0");
+    success(p.cmd(&["put", ".", "90", "sample"]));
+    let stats = format!("stats/{}", p.ssd);
+    let saved = fs::read_to_string(p.path(&stats)).unwrap();
+    let fields: Vec<_> = saved.split_whitespace().collect();
+    let initial = 200 * 1024 * 1024;
+    assert_ne!(fields[3], initial.to_string());
+    assert!(
+        success(p.cmd(&["status", "."]))
+            .lines()
+            .next()
+            .unwrap()
+            .contains(&format!("Bps={} ", fields[3]))
+    );
+    for bad in [String::from("bad record"), format!("1 {initial} 1 5 10 20")] {
+        p.write(&stats, bad);
+        assert!(
+            success(p.cmd(&["status", "."]))
+                .lines()
+                .next()
+                .unwrap()
+                .contains(&format!("Bps={initial} "))
+        );
+    }
+}
+
+#[test]
+fn migrate_cold_file_only_after_verified_publication() {
+    let p = Pool::new();
+    p.write("a file", b"payload");
+    success(p.cmd(&["put", ".", "90", "a file"]));
+    success(p.cmd(&["migrate", ".", "--min-mib=0"]));
+    assert!(p.path("flash/a file").exists());
+    p.write("flash/a file", "damaged");
+    let relocate = ["migrate", ".", "--cold-secs=0", "--min-mib=0"];
+    p.fail(&relocate);
+    assert_eq!(fs::read_dir(p.path("disk")).unwrap().count(), 1);
+    assert!(p.path("flash/a file").exists());
+    p.write("flash/a file", "payload");
+    success(p.cmd(&relocate));
+    assert!(!p.path("flash/a file").exists());
+    assert!(!p.path("moving").exists());
+    assert!(success(p.cmd(&["list", "."])).starts_with(&p.hdd));
+    success(p.cmd(&["get", ".", "a file", "copy"]));
+    assert_eq!(fs::read(p.path("copy")).unwrap(), b"payload");
+}
+
+#[test]
+fn resume_selects_the_committed_side_and_never_discards_the_only_good_copy() {
+    for switched in [true, false] {
+        let p = Pool::new();
+        p.write("item", "original");
+        success(p.cmd(&["put", ".", "90", "item"]));
+        let a = fs::read_to_string(p.path("files/item")).unwrap();
+        let hash = a.split_whitespace().last().unwrap();
+        let b = format!("{} 8 {hash} new", p.hdd);
+        p.write("disk/new", if switched { "tampered" } else { "original" });
+        p.write("moving", format!("item\n{} item\n{b}\n", a.trim()));
+        if switched {
+            p.write("files/item", &b);
+            p.fail(&["migrate", "."]);
+            assert!(p.path("flash/item").exists() && p.path("moving").exists());
+            p.write("disk/new", "original");
+        }
+        success(p.cmd(&["migrate", "."]));
+        assert_eq!(p.path("disk/new").exists(), switched);
+        assert_eq!(p.path("flash/item").exists(), !switched);
+        assert!(!p.path("moving").exists());
+    }
+}
+
+#[test]
+fn zero_cooling_ignores_clock_skew_but_normal_cooling_does_not() {
+    let p = Pool::new();
+    p.write("future", "payload");
+    success(p.cmd(&["put", ".", "90", "future"]));
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    File::options()
+        .write(true)
+        .open(p.path("files/future"))
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+    success(p.cmd(&["migrate", ".", "--min-mib=0", "--cold-secs=1"]));
+    assert!(p.path("flash/future").exists());
+    success(p.cmd(&["migrate", ".", "--min-mib=0", "--cold-secs=0"]));
+    assert!(!p.path("flash/future").exists());
+    success(p.cmd(&["get", ".", "future", "result"]));
+    assert_eq!(fs::read(p.path("result")).unwrap(), b"payload");
+}
+
+#[test]
+fn reused_name_keeps_the_renamed_file_intact() {
+    let p = Pool::new();
+    p.configure("-", "0");
+    p.write("a", "original");
+    success(p.cmd(&["put", ".", "90", "a"]));
+    let receipt = fs::read_to_string(p.path("files/a")).unwrap();
+    p.write("files/a", format!("{} a\n", receipt.trim()));
+    fs::rename(p.path("files/a"), p.path("files/b")).unwrap();
+    p.write("a", "replacement");
+    success(p.cmd(&["put", ".", "90", "a"]));
+    success(p.cmd(&["get", ".", "a", "new"]));
+    success(p.cmd(&["get", ".", "b", "old"]));
+    assert_eq!(fs::read(p.path("new")).unwrap(), b"replacement");
+    assert_eq!(fs::read(p.path("old")).unwrap(), b"original");
+}
+
+#[test]
+fn broken_file_does_not_desynchronize_the_volume_stream() {
+    let p = Pool::new();
+    p.write("flash/short", b"x");
+    p.write("flash/healthy", b"abc");
+    let mut worker = Command::new(BIN)
+        .current_dir(p.dir.path())
+        .args(["serve-shared", "flash", &p.ssd])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    input
+        .write_all(b"READ 0 5 short\nGET 5 short\nREAD 0 3 healthy\nGET 3 healthy\n")
+        .unwrap();
+    drop(input);
+    let output = success(worker.wait_with_output().unwrap());
+    let (hello, rest) = output.split_once('\n').unwrap();
+    assert!(hello.starts_with("KURA3 "));
+    assert_eq!(rest, "ERROR\nERROR\nDATA\nabcDATA 3\nabc");
+}
+
+#[test]
+fn batch_get_keeps_outputs_separate_and_rejects_ambiguous_pairs() {
+    let p = Pool::new();
+    p.write("a", "one");
+    p.write("b", "two");
+    p.write("c", vec![7; 4 << 20]);
+    success(p.cmd(&["put", ".", "90", "a", "c", "b"]));
+    p.fail(&["get", ".", "a", "out", "b"]);
+    p.fail(&["get", ".", "a", "out", "b", "out"]);
+    assert!(!p.path("out").exists());
+    success(p.cmd(&["get", ".", "a", "aa", "b", "bb", "c", "cc"]));
+    for n in ["a", "b", "c"] {
+        assert_eq!(
+            fs::read(p.path(n)).unwrap(),
+            fs::read(p.path(&n.repeat(2))).unwrap()
+        );
+    }
+}
+
+#[test]
+fn patch_requires_intact_base_and_explicit_commit() {
+    use sha2::{Digest, Sha256};
+    let p = Pool::new();
+    let src = b"abcdef";
+    p.write("flash/original", src);
+    let digest = |payload: &[u8]| {
+        Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let request = |hash: &str, start: u64, end: u64, commit: bool| {
+        let mut worker = Command::new(BIN)
+            .current_dir(p.dir.path())
+            .args(["serve-shared", "flash", &p.ssd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut pipe = worker.stdin.take().unwrap();
+        let mut reader = BufReader::new(worker.stdout.take().unwrap()).lines();
+        assert!(reader.next().unwrap().unwrap().starts_with("KURA3 "));
+        writeln!(pipe, "PATCH 6 3 9 1 0 {hash} version original").unwrap();
+        let status = reader.next().unwrap().unwrap();
+        if status == "READY" {
+            let mut buf = start.to_be_bytes().to_vec();
+            buf.extend(end.to_be_bytes());
+            buf.extend(b"xx");
+            pipe.write_all(&buf).unwrap();
+            if start == 5 && end == 7 {
+                assert_eq!(reader.next().unwrap().unwrap(), digest(&buf));
+                if commit {
+                    writeln!(pipe, "COMMIT").unwrap();
+                    assert!(
+                        reader
+                            .next()
+                            .unwrap()
+                            .unwrap()
+                            .ends_with(&digest(b"abc\0\0xx\0\0"))
+                    );
+                }
+            }
+        }
+        drop(pipe);
+        worker.wait().unwrap();
+        status
+    };
+    let hash = digest(src);
+    assert_eq!(request(&"0".repeat(64), 5, 7, true), "ERROR");
+    assert_eq!(request(&hash, 5, 7, false), "READY");
+    assert_eq!(request(&hash, 8, 10, false), "READY");
+    assert_eq!(fs::read_dir(p.path("flash")).unwrap().count(), 2);
+    assert_eq!(request(&hash, 5, 7, true), "READY");
+    assert_eq!(fs::read(p.path("flash/original")).unwrap(), src);
+    assert_eq!(fs::read(p.path("flash/version")).unwrap(), b"abc\0\0xx\0\0");
+}

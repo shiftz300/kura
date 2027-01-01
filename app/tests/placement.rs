@@ -1,0 +1,162 @@
+use kura::router::{Choice, Hint, Medium, Node, Policy, Profile, Write};
+
+const MIB: u64 = 1 << 20;
+const SMALL: Write = Write {
+    bytes: 4096,
+    sync: false,
+    hint: Hint::Auto,
+};
+const LARGE: Write = Write {
+    bytes: 128 * MIB,
+    ..SMALL
+};
+
+fn pool() -> [Node; 2] {
+    let ssd = Node {
+        id: 1,
+        medium: Medium::Ssd,
+        writable: true,
+        expires_ms: 100,
+        available_bytes: u64::MAX,
+        write_budget_bytes: u64::MAX,
+        queue_us: 0,
+        profile: Profile {
+            bytes_per_second: 300 * MIB,
+            setup_us: 200,
+            sync_us: Some(500),
+        },
+    };
+    let hdd = Node {
+        id: 2,
+        medium: Medium::Hdd,
+        profile: Profile {
+            bytes_per_second: 90 * MIB,
+            setup_us: 1_000,
+            sync_us: Some(20_000),
+        },
+        ..ssd
+    };
+    [ssd, hdd]
+}
+
+fn choose(nodes: &[Node], write: Write) -> Option<Choice> {
+    Policy::default().choose(nodes, 99, 100 * MIB, write)
+}
+
+#[test]
+fn big_files_spare_flash_when_the_ingress_is_the_bottleneck() {
+    let nodes = pool();
+    assert_eq!(choose(&nodes, SMALL).unwrap().id, 1);
+    assert_eq!(choose(&nodes, LARGE).unwrap().id, 2);
+    let fast = Policy::default()
+        .choose(&nodes, 99, 400 * MIB, LARGE)
+        .unwrap();
+    assert_eq!(fast.id, 1);
+    assert_eq!(fast.eta_us, 426_867);
+    assert_eq!(
+        choose(
+            &nodes,
+            Write {
+                hint: Hint::Latency,
+                ..LARGE
+            }
+        )
+        .unwrap()
+        .id,
+        1
+    );
+}
+
+#[test]
+fn queue_pressure_changes_the_next_placement() {
+    let mut nodes = pool();
+    nodes[0].queue_us = 2_500;
+    assert_eq!(choose(&nodes, SMALL).unwrap().id, 1);
+    nodes[0].queue_us = 10_000;
+    assert_eq!(choose(&nodes, SMALL).unwrap().id, 2);
+    assert_eq!(
+        choose(
+            &nodes,
+            Write {
+                sync: true,
+                ..SMALL
+            }
+        )
+        .unwrap()
+        .id,
+        1
+    );
+}
+
+#[test]
+fn passive_slowdown_and_recovery() {
+    let mut nodes = pool();
+    nodes[1].profile.observe_transfer(10 * MIB, 1_000_000);
+    assert_eq!(nodes[1].profile.bytes_per_second, 50 * MIB);
+    assert_eq!(choose(&nodes, LARGE).unwrap().id, 1);
+    nodes[1].profile.observe_transfer(90 * MIB, 1_000_000);
+    assert_eq!(nodes[1].profile.bytes_per_second, 60 * MIB);
+    for _ in 0..8 {
+        nodes[1].profile.observe_transfer(90 * MIB, 1_000_000);
+    }
+    assert_eq!(choose(&nodes, LARGE).unwrap().id, 2);
+}
+
+#[test]
+fn no_unsafe_fallback_when_capacity_or_budget_runs_out() {
+    let mut nodes = pool();
+    nodes[0].write_budget_bytes = SMALL.bytes - 1;
+    nodes[1].available_bytes = SMALL.bytes;
+    assert_eq!(choose(&nodes, SMALL).unwrap().id, 2);
+    nodes[1].available_bytes -= 1;
+    assert!(choose(&nodes, SMALL).is_none());
+}
+
+#[test]
+fn stale_or_failed_paths_are_excluded() {
+    let mut nodes = pool();
+    nodes[0].expires_ms = 99;
+    nodes[1].writable = false;
+    assert!(choose(&nodes, SMALL).is_none());
+    assert!(choose(&[], SMALL).is_none());
+    assert!(Policy::default().choose(&pool(), 99, 0, SMALL).is_none());
+}
+
+#[test]
+fn sync_is_a_hard_requirement_and_samples_are_independent() {
+    let mut node = pool()[0];
+    node.profile.sync_us = None;
+    node.profile.observe_sync(50);
+    node.profile.observe_setup(400);
+    node.profile.observe_transfer(0, 1);
+    node.profile.observe_transfer(42, 0);
+    assert_eq!(node.profile.setup_us, 300);
+    assert_eq!(node.profile.bytes_per_second, 300 * MIB);
+    assert!(
+        choose(
+            &[node],
+            Write {
+                sync: true,
+                ..SMALL
+            }
+        )
+        .is_none()
+    );
+    assert!(choose(&[node], SMALL).is_some());
+}
+
+#[test]
+fn ties_are_stable_even_at_extreme_sizes() {
+    let mut a = pool()[1];
+    a.queue_us = u64::MAX;
+    a.profile.bytes_per_second = 1;
+    let b = Node { id: 3, ..a };
+    let huge = Write {
+        bytes: u64::MAX,
+        ..LARGE
+    };
+    let selected = choose(&[b, a], huge).unwrap();
+    assert_eq!(selected.id, a.id);
+    assert!(selected.eta_us > u128::from(u64::MAX));
+    assert_eq!(Some(selected), choose(&[a, b], huge));
+}

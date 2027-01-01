@@ -35,9 +35,10 @@ jobs:
       - name: Exercise native binaries
         run: |
           python tests/wifi_tool.py
-          target/release/kura-fetch --help
-          target/release/kura-object --help
-          target/release/kura-probe "$RUNNER_TEMP" 65536
+          target/release/kura --help
+          target/release/kura fetch --help
+          target/release/kura object --help
+          target/release/kura probe "$RUNNER_TEMP" 65536
       - name: Check POSIX protocol and embedded statistics
         if: runner.os == 'Linux'
         run: |
@@ -45,6 +46,7 @@ jobs:
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
           python tests/fetch.py build
+          python tests/migration_crash.py target/release/kura
           c++ -std=c++17 -O2 tests/touch_coords.cpp -o "$RUNNER_TEMP/touch-coords"
           "$RUNNER_TEMP/touch-coords"
           c++ -std=c++17 -O2 tests/flow_plot.cpp -o "$RUNNER_TEMP/plot"

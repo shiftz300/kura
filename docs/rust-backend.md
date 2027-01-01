@@ -26,10 +26,10 @@
 此实验比较同一算法在两种预算下的文件调用成本。写后读取命中系统页缓存，数据不能用于推算 SSD 或 CYD 卡槽的物理带宽。CSV 中的 p99 是每轮 64 次应用请求的最近秩百分位数，在该样本量下等于最大值。复现时可指定另一个挂载卷作为临时目录。
 
 ```sh
-cargo build --locked --release --features probe --bin kura-probe
+cargo build --locked --release -p kura
 for limit in 4096 65536 4096 65536 4096 65536
 do
-    target/release/kura-probe /private/tmp "$limit"
+    target/release/kura probe /private/tmp "$limit"
 done
 ```
 

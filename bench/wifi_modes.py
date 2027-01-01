@@ -105,7 +105,7 @@ def verify(args, uart, out, tmp, requests, name):
             if password is not None:
                 hotspot_password = password
             def obj(*parts):
-                return run_client(args.object_client, [endpoint, *parts], object_key)
+                return run_client(args.client, ["object", endpoint, *parts], object_key)
             info = obj("stat", name)
             if ((generation is None and info.get("exists") != "false") or
                     (generation is not None and info.get("generation") != generation)):
@@ -124,7 +124,7 @@ def verify(args, uart, out, tmp, requests, name):
         with service(uart, mode, requests[mode][1], True, args.host_hook, hotspot_password) as (endpoint, _, _password):
             path = tmp / f"marker-{step}"
             started = time.monotonic()
-            run_client(args.file_client, ["--sha256", hashlib.sha256(MARKER).hexdigest(), endpoint, path])
+            run_client(args.client, ["fetch", "--sha256", hashlib.sha256(MARKER).hexdigest(), endpoint, path])
             if path.read_bytes() != MARKER:
                 raise RuntimeError("KUD1 ownership marker differs from expected bytes")
             record("KUD1", "fetch", MARKER_PATH, MARKER, started)
@@ -141,19 +141,17 @@ def main():
     ap.add_argument("--modes", choices=("sta", "ap"), nargs="+", default=["sta", "ap", "sta"])
     ap.add_argument("--bytes", type=int, default=8193, help="object size per PUT (default: 8193)")
     suffix = ".exe" if os.name == "nt" else ""
-    ap.add_argument("--object-client", type=Path, default=ROOT / "target/release" / ("kura-object" + suffix))
-    ap.add_argument("--file-client", type=Path, default=ROOT / "target/release" / ("kura-fetch" + suffix))
+    ap.add_argument("--client", type=Path, default=ROOT / "target/release" / ("kura" + suffix))
     ap.add_argument("--host-hook", type=Path, help="explicit executable for host AP join/restore; reads JSON from stdin")
     args = ap.parse_args()
     if not 1 <= args.bytes <= 16 * 1024 * 1024:
         ap.error("--bytes must be 1 to 16777216")
-    for path in [args.object_client, args.file_client] + ([args.host_hook] if args.host_hook else []):
+    for path in [args.client] + ([args.host_hook] if args.host_hook else []):
         if not path.is_file():
             ap.error(f"executable file missing: {path}")
     if args.host_hook:
         args.host_hook = args.host_hook.resolve()
-    args.object_client = args.object_client.resolve()
-    args.file_client = args.file_client.resolve()
+    args.client = args.client.resolve()
     try:
         import serial
     except ImportError:

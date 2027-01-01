@@ -71,7 +71,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("port")
     ap.add_argument("csv",type=Path)
-    ap.add_argument("--client",type=Path,default=Path("target/release/kura-object"))
+    ap.add_argument("--client",type=Path,default=Path("target/release/kura"))
     ap.add_argument("--fixture-bytes", type=int, default=1024*1024+37)
     ap.add_argument("--test-timeout", action="store_true", help="also leave a staged replacement idle for 62 seconds")
     args = ap.parse_args()
@@ -92,7 +92,7 @@ def main():
             print(op,n,ms,flush=True)
         def cli(*parts):
             env=dict(os.environ,KURA_OBJECT_KEY=session.secret.hex())
-            proc=subprocess.run([args.client,f"{session.endpoint[0]}:{session.endpoint[1]}",*parts],
+            proc=subprocess.run([args.client,"object",f"{session.endpoint[0]}:{session.endpoint[1]}",*parts],
                                 check=True,env=env,capture_output=True,text=True,timeout=180)
             return fields(proc.stdout)
         reset(uart)

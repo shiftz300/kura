@@ -8,11 +8,6 @@ publish = false
 [lib]
 path = "backend/lib.rs"
 
-[[bin]]
-name = "kura-probe"
-path = "backend/probe.rs"
-required-features = ["probe"]
-
 [features]
 default = ["std"]
 std = []
@@ -22,7 +17,8 @@ probe = ["std", "dep:tempfile"]
 tempfile = { version = "3.27", optional = true }
 
 [workspace]
-members = ["adapters/sd", "client"]
+members = ["adapters/sd", "client", "app"]
+default-members = [".", "app", "client", "adapters/sd"]
 exclude = ["boards/cyd"]
 resolver = "3"
 

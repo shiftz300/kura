@@ -1,0 +1,919 @@
+//! One FUSE request loop and one optional cold-file mover in the same process.
+use crate::{
+    migration::{self, Active, Options, replace},
+    pool::{self, Record, logical, record, touch},
+    session::{Session as Link, targets},
+    wire::{BLOCK, MAX_EXTENTS, MIB, check},
+};
+use fuser::*;
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    fs::{self, File},
+    io,
+    os::unix::fs::{FileExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, SystemTime},
+};
+use tempfile::NamedTempFile;
+
+const TTL: Duration = Duration::ZERO;
+const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
+fn err(code: i32) -> io::Error {
+    io::Error::from_raw_os_error(code)
+}
+fn file_times(f: &File) -> io::Result<fs::FileTimes> {
+    let m = f.metadata()?;
+    Ok(fs::FileTimes::new()
+        .set_modified(m.modified()?)
+        .set_accessed(m.accessed()?))
+}
+fn sync_parent(path: &Path) -> io::Result<()> {
+    File::open(path.parent().unwrap())?.sync_all()
+}
+
+pub fn run(pool: &str, dir: &str, opts: Options) -> io::Result<()> {
+    let pool = fs::canonicalize(pool)?;
+    let dir = fs::canonicalize(dir)?;
+    check(
+        !pool.starts_with(&dir) && !dir.starts_with(&pool) && fs::read_dir(&dir)?.next().is_none(),
+        "mountpoint must be empty and separate from the catalog",
+    )?;
+    let pool = pool.to_str().ok_or_else(|| err(libc::EINVAL))?;
+    let _writer = pool::lock(pool)?;
+    migration::resume(pool)?;
+    let active = Arc::new(Active::default());
+    let state = State::new(pool, active.clone(), opts.ingress)?;
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::FSName("kura".into()),
+        MountOption::DefaultPermissions,
+        MountOption::NoSuid,
+        MountOption::NoDev,
+        MountOption::NoExec,
+        MountOption::NoAtime,
+    ];
+    let session = Session::new(Mount(Mutex::new(state)), dir, &config)?;
+    let (stop, rx) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        if opts.interval > 0 {
+            scope.spawn(move || {
+                let mut disks = Vec::new();
+                let mut sources = HashMap::new();
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(Duration::from_secs(opts.interval))
+                {
+                    if let Err(e) = migration::cycle(pool, opts, &active, &mut disks, &mut sources)
+                    {
+                        eprintln!("migration: {e}");
+                        disks.clear();
+                        sources.clear();
+                    }
+                }
+            });
+        }
+        let result = session.run();
+        drop(stop);
+        result
+    })
+}
+
+struct Mount(Mutex<State>);
+/// Bytes below keep come from the immutable base unless overwritten.
+/// Bytes beyond keep are holes or local writes in the sparse staging file.
+struct Delta {
+    keep: u64,
+    ranges: Vec<std::ops::Range<u64>>,
+}
+impl Delta {
+    fn resize(&mut self, size: u64) {
+        self.keep = self.keep.min(size);
+        self.ranges.retain(|r| r.start < size);
+        if let Some(last) = self.ranges.last_mut() {
+            last.end = last.end.min(size);
+        }
+    }
+    fn insert(&mut self, mut change: std::ops::Range<u64>) {
+        if change.is_empty() {
+            return;
+        }
+        let first = self.ranges.partition_point(|r| r.end < change.start);
+        let end = self.ranges.partition_point(|r| r.start <= change.end);
+        if first < end {
+            change.start = change.start.min(self.ranges[first].start);
+            change.end = change.end.max(self.ranges[end - 1].end);
+        }
+        self.ranges.splice(first..end, [change]);
+    }
+}
+struct Open {
+    count: u64,
+    base: Option<Record>,
+    stage: Option<NamedTempFile>,
+    delta: Option<Delta>,
+    dirty: bool,
+}
+
+struct State {
+    pool: String,
+    root: PathBuf,
+    active: Arc<Active>,
+    links: Vec<Link>,
+    ingress: u64,
+    next: u64,
+    paths: HashMap<INodeNo, (String, u64)>,
+    ids: HashMap<String, INodeNo>,
+    open: HashMap<String, Open>,
+}
+
+impl State {
+    fn new(pool: &str, active: Arc<Active>, ingress: u64) -> io::Result<Self> {
+        let links: Vec<_> = targets(pool)?
+            .into_iter()
+            .filter_map(|t| t.shared().map_err(|e| eprintln!("node {}: {e}", t.id)).ok())
+            .collect();
+        check(!links.is_empty(), "no storage nodes")?;
+        Ok(Self {
+            pool: pool.into(),
+            root: Path::new(pool).join("files"),
+            active,
+            links,
+            ingress,
+            next: 2,
+            paths: HashMap::from([(INodeNo::ROOT, (String::new(), 1))]),
+            ids: HashMap::from([(String::new(), INodeNo::ROOT)]),
+            open: HashMap::new(),
+        })
+    }
+    fn path(&self, ino: INodeNo) -> io::Result<String> {
+        self.paths
+            .get(&ino)
+            .map(|e| e.0.clone())
+            .ok_or_else(|| err(libc::ENOENT))
+    }
+    fn child(&self, parent: INodeNo, name: &OsStr) -> io::Result<String> {
+        let parent = self.path(parent)?;
+        let leaf = name.to_str().ok_or_else(|| err(libc::EINVAL))?;
+        if leaf.contains('/') {
+            return Err(err(libc::EINVAL));
+        }
+        logical(leaf).map_err(|_| err(libc::EINVAL))?;
+        Ok(if parent.is_empty() {
+            leaf.into()
+        } else {
+            format!("{parent}/{leaf}")
+        })
+    }
+    fn lookup(&mut self, name: String) -> io::Result<FileAttr> {
+        let ino = self.ids.get(&name).copied().unwrap_or(INodeNo(self.next));
+        let attr = self.attr(ino, &name)?;
+        if ino.0 == self.next {
+            self.next += 1;
+            self.ids.insert(name.clone(), ino);
+        }
+        self.paths.entry(ino).or_insert((name, 0)).1 += 1;
+        Ok(attr)
+    }
+    fn forget(&mut self, ino: INodeNo, n: u64) {
+        if ino == INodeNo::ROOT {
+            return;
+        }
+        if let Some((name, refs)) = self.paths.get_mut(&ino) {
+            *refs = refs.saturating_sub(n);
+            if *refs == 0 && !self.open.contains_key(name) {
+                self.ids.remove(name);
+                self.paths.remove(&ino);
+            }
+        }
+    }
+    fn attr(&self, ino: INodeNo, name: &str) -> io::Result<FileAttr> {
+        let staged = self.open.get(name).and_then(|h| h.stage.as_ref());
+        let meta = match staged {
+            Some(file) => file.as_file().metadata()?,
+            None => fs::symlink_metadata(self.root.join(name))?,
+        };
+        let dir = meta.is_dir();
+        if !dir && !meta.is_file() {
+            return Err(err(libc::EIO));
+        }
+        let size = if dir {
+            0
+        } else if staged.is_some() {
+            meta.len()
+        } else {
+            record(&self.pool, name)?.size
+        };
+        Ok(FileAttr {
+            ino,
+            size,
+            blocks: size.div_ceil(512),
+            atime: meta.accessed()?,
+            mtime: meta.modified()?,
+            ctime: meta.modified()?,
+            crtime: SystemTime::UNIX_EPOCH,
+            kind: if dir {
+                FileType::Directory
+            } else {
+                FileType::RegularFile
+            },
+            perm: if dir { 0o700 } else { 0o600 },
+            nlink: if dir { 2 } else { 1 },
+            uid: meta.uid(),
+            gid: meta.gid(),
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        })
+    }
+    fn link(&mut self, id: u64) -> io::Result<&mut Link> {
+        self.links
+            .iter_mut()
+            .find(|s| s.node.id == id)
+            .ok_or_else(|| err(libc::EHOSTDOWN))
+    }
+    fn vacant(&self, name: &str) -> io::Result<()> {
+        if self.root.join(name).try_exists()?
+            || self.open.contains_key(name)
+            || Path::new(&self.pool)
+                .join("pending")
+                .join(name)
+                .try_exists()?
+        {
+            return Err(err(libc::EEXIST));
+        }
+        Ok(())
+    }
+    fn open(&mut self, name: &str, create: bool, truncate: bool) -> io::Result<()> {
+        if create {
+            self.vacant(name)?;
+        }
+        if !self.open.contains_key(name) {
+            let mut active = self.active.lock().unwrap();
+            let base = if create {
+                None
+            } else {
+                let r = record(&self.pool, name)?;
+                if !self.links.iter().any(|s| s.node.id == r.id) {
+                    return Err(err(libc::EHOSTDOWN));
+                }
+                touch(&self.pool, name);
+                Some(r)
+            };
+            self.open.insert(
+                name.into(),
+                Open {
+                    count: 0,
+                    base,
+                    stage: None,
+                    delta: None,
+                    dirty: false,
+                },
+            );
+            active.insert(name.into());
+        }
+        self.open.get_mut(name).unwrap().count += 1;
+        if (create || truncate)
+            && let Err(e) = self.resize(name, 0)
+        {
+            self.close(name);
+            return Err(e);
+        }
+        Ok(())
+    }
+    // Stage only mutations. A read-only open never downloads a whole file.
+    fn stage(&mut self, name: &str, blank: bool) -> io::Result<&File> {
+        let h = self.open.get(name).ok_or_else(|| err(libc::EBADF))?;
+        if h.stage.is_none() {
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".edit-")
+                .tempfile_in(&self.pool)?;
+            let mut delta = None;
+            if !blank && let Some(r) = h.base.clone() {
+                let session = self.link(r.id)?;
+                if r.size >= MIB && session.patch_supported {
+                    tmp.as_file().set_len(r.size)?;
+                    delta = Some(Delta {
+                        keep: r.size,
+                        ranges: Vec::new(),
+                    });
+                } else {
+                    session.fetch(&r.key, r.size, &r.hash, tmp.as_file_mut(), false)?;
+                }
+            }
+            let h = self.open.get_mut(name).unwrap();
+            h.stage = Some(tmp);
+            h.delta = delta;
+        }
+        Ok(self.open[name].stage.as_ref().unwrap().as_file())
+    }
+    fn resize(&mut self, name: &str, size: u64) -> io::Result<()> {
+        self.stage(name, size == 0)?.set_len(size)?;
+        let h = self.open.get_mut(name).unwrap();
+        if let Some(delta) = &mut h.delta {
+            delta.resize(size);
+            if delta.keep == 0 {
+                h.delta = None;
+            }
+        }
+        h.dirty = true;
+        Ok(())
+    }
+    fn read(&mut self, name: &str, offset: u64, n: u32) -> io::Result<Vec<u8>> {
+        let h = self.open.get(name).ok_or_else(|| err(libc::EBADF))?;
+        let len = if let Some(tmp) = &h.stage {
+            tmp.as_file().metadata()?.len()
+        } else {
+            h.base.as_ref().unwrap().size
+        };
+        let mut buf = vec![0; len.saturating_sub(offset).min(n.into()) as usize];
+        if buf.is_empty() {
+            return Ok(buf);
+        }
+        if let Some(delta) = &h.delta {
+            let r = h.base.as_ref().unwrap();
+            let end = offset + buf.len() as u64;
+            let first = delta.ranges.partition_point(|r| r.end <= offset);
+            let source = self
+                .links
+                .iter_mut()
+                .find(|s| s.node.id == r.id)
+                .ok_or_else(|| err(libc::EHOSTDOWN))?;
+            // Coalesce gaps into a single base read for scattered updates.
+            // Skip it entirely if the requested base bytes are all staged.
+            let old_end = end.min(delta.keep);
+            let covered = delta
+                .ranges
+                .get(first)
+                .is_some_and(|r| r.start <= offset && r.end >= old_end);
+            if offset < old_end && !covered {
+                source.range(&r.key, offset, &mut buf[..(old_end - offset) as usize])?;
+            }
+            let stage = h.stage.as_ref().unwrap().as_file();
+            for span in delta.ranges[first..]
+                .iter()
+                .take_while(|span| span.start < end)
+            {
+                let a = span.start.max(offset);
+                let b = span.end.min(end);
+                stage.read_exact_at(&mut buf[(a - offset) as usize..(b - offset) as usize], a)?;
+            }
+        } else if let Some(tmp) = &h.stage {
+            tmp.as_file().read_exact_at(&mut buf, offset)?;
+        } else {
+            let r = h.base.clone().unwrap();
+            self.link(r.id)?.range(&r.key, offset, &mut buf)?;
+        }
+        Ok(buf)
+    }
+    // Bound extent metadata even for a long sequence of scattered writes.
+    // Build a verified full version before abandoning the sparse overlay.
+    fn materialize(&mut self, name: &str) -> io::Result<()> {
+        let mut full = tempfile::Builder::new()
+            .prefix(".edit-")
+            .tempfile_in(&self.pool)?;
+        let r = self.open[name].base.clone().unwrap();
+        self.link(r.id)?
+            .fetch(&r.key, r.size, &r.hash, full.as_file_mut(), false)?;
+        let h = self.open.get_mut(name).unwrap();
+        let delta = h.delta.as_ref().unwrap();
+        let stage = h.stage.as_ref().unwrap().as_file();
+        full.as_file().set_len(delta.keep)?;
+        full.as_file().set_len(stage.metadata()?.len())?;
+        let mut buf = vec![0; BLOCK];
+        for span in &delta.ranges {
+            let mut pos = span.start;
+            while pos < span.end {
+                let n = (span.end - pos).min(BLOCK as u64) as usize;
+                stage.read_exact_at(&mut buf[..n], pos)?;
+                full.as_file().write_all_at(&buf[..n], pos)?;
+                pos += n as u64;
+            }
+        }
+        h.stage = Some(full);
+        h.delta = None;
+        Ok(())
+    }
+    fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| err(libc::EFBIG))?;
+        if self
+            .open
+            .get(name)
+            .and_then(|h| h.delta.as_ref())
+            .is_some_and(|d| d.ranges.len() >= MAX_EXTENTS)
+        {
+            self.materialize(name)?;
+        }
+        self.stage(name, false)?.write_all_at(data, offset)?;
+        let h = self.open.get_mut(name).unwrap();
+        if let Some(delta) = &mut h.delta {
+            delta.insert(offset..end);
+        }
+        h.dirty = true;
+        Ok(())
+    }
+    fn retire(&mut self, r: &Record) {
+        if let Err(e) = self
+            .link(r.id)
+            .and_then(|s| s.checked(&r.key, &r.hash, true))
+        {
+            eprintln!("retained old version {} on {}: {e}", r.key, r.id);
+        }
+    }
+    fn commit(&mut self, name: &str) -> io::Result<()> {
+        let h = self.open.get(name).ok_or_else(|| err(libc::EBADF))?;
+        if !h.dirty {
+            return Ok(());
+        }
+        let file = h.stage.as_ref().unwrap().reopen()?;
+        let size = file.metadata()?.len();
+        let old = h.base.clone();
+        let path = self.root.join(name);
+        let key = migration::key()?;
+        let (id, hash) = if let Some(r) = &old {
+            check(record(&self.pool, name)? == *r, "stale edit")?;
+            let dst = self
+                .links
+                .iter_mut()
+                .find(|s| s.node.id == r.id)
+                .ok_or_else(|| err(libc::EHOSTDOWN))?;
+            let hash = if let Some(delta) = &h.delta {
+                dst.patch(r, &key, &file, delta.keep, &delta.ranges)?
+            } else {
+                let (hash, ..) = dst.upload(&key, size, file, |_| Ok(()))?;
+                dst.checked(&key, &hash, false)?;
+                hash
+            };
+            (r.id, hash)
+        } else {
+            check(!path.try_exists()?, "new file conflict")?;
+            let dst = migration::pick(&mut self.links, size, self.ingress)?;
+            let (hash, ..) = dst.upload(&key, size, file, |_| Ok(()))?;
+            (dst.node.id, hash)
+        };
+        let next = Record {
+            id,
+            key,
+            hash,
+            size,
+        };
+        let m = file_times(self.open[name].stage.as_ref().unwrap().as_file())?;
+        replace(Path::new(&self.pool), &path, &next.encode(), Some(m))?;
+        let h = self.open.get_mut(name).unwrap();
+        if h.delta.is_some() || size >= MIB {
+            h.stage = None;
+            h.delta = None;
+        }
+        h.base = Some(next);
+        h.dirty = false;
+        if let Some(r) = old {
+            self.retire(&r);
+        }
+        Ok(())
+    }
+    fn close(&mut self, name: &str) {
+        let Some(h) = self.open.get_mut(name) else {
+            return;
+        };
+        h.count -= 1;
+        if h.count != 0 {
+            return;
+        }
+        let h = self.open.remove(name).unwrap();
+        if h.dirty
+            && let Some(file) = h.stage
+        {
+            let path = file.into_temp_path().keep();
+            eprintln!("uncommitted local edit {name}: {path:?}");
+            if let (Ok(path), Some(delta), Some(r)) = (path, h.delta, h.base) {
+                use std::io::Write;
+                let save = || -> io::Result<()> {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut out = File::options()
+                        .mode(0o600)
+                        .create_new(true)
+                        .write(true)
+                        .open(path.with_extension("ranges"))?;
+                    writeln!(out, "{name}\n{}\n{}", r.encode(), delta.keep)?;
+                    for span in delta.ranges {
+                        writeln!(out, "{} {}", span.start, span.end)?;
+                    }
+                    out.sync_all()
+                };
+                if let Err(e) = save() {
+                    eprintln!("failed to save edit ranges: {e}");
+                }
+            }
+        }
+        self.active.lock().unwrap().remove(name);
+        if let Some(&ino) = self.ids.get(name) {
+            self.forget(ino, 0);
+        }
+    }
+    fn remove(&mut self, name: &str, dir: bool) -> io::Result<()> {
+        let active = self.active.lock().unwrap();
+        if active.iter().any(|p| Path::new(p).starts_with(name)) {
+            return Err(err(libc::EBUSY));
+        }
+        let path = self.root.join(name);
+        let stale = if dir {
+            fs::remove_dir(&path)?;
+            None
+        } else {
+            let old = record(&self.pool, name)?;
+            fs::remove_file(&path)?;
+            Some(old)
+        };
+        sync_parent(&path)?;
+        if let Some(ino) = self.ids.remove(name) {
+            self.paths.remove(&ino);
+        }
+        drop(active);
+        if let Some(r) = stale {
+            self.retire(&r)
+        }
+        Ok(())
+    }
+
+    fn rename(&mut self, from: &str, to: &str, flags: RenameFlags) -> io::Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        if !(flags - RenameFlags::RENAME_NOREPLACE).is_empty() {
+            return Err(err(libc::ENOTSUP));
+        }
+        let active = self.active.lock().unwrap();
+        if active
+            .iter()
+            .any(|p| Path::new(p).starts_with(from) || Path::new(p).starts_with(to))
+        {
+            return Err(err(libc::EBUSY));
+        }
+        let src = self.root.join(from);
+        let dst = self.root.join(to);
+        if Path::new(&self.pool)
+            .join("pending")
+            .join(to)
+            .try_exists()?
+            || dst.try_exists()? && flags.contains(RenameFlags::RENAME_NOREPLACE)
+        {
+            return Err(err(libc::EEXIST));
+        }
+        let prior = if dst.is_file() {
+            Some(record(&self.pool, to)?)
+        } else {
+            None
+        };
+        // Legacy receipts derive their physical key from the old basename.
+        if src.is_file() {
+            let r = record(&self.pool, from)?;
+            if r.key == from {
+                let m = src.metadata()?;
+                replace(
+                    Path::new(&self.pool),
+                    &src,
+                    &r.encode(),
+                    Some(
+                        fs::FileTimes::new()
+                            .set_modified(m.modified()?)
+                            .set_accessed(m.accessed()?),
+                    ),
+                )?;
+            }
+        }
+        fs::rename(&src, &dst)?;
+        if let Some(ino) = self.ids.remove(to) {
+            self.paths.remove(&ino);
+        }
+        for (ino, (path, _)) in &mut self.paths {
+            if path == from || path.strip_prefix(from).is_some_and(|p| p.starts_with('/')) {
+                self.ids.remove(path);
+                path.replace_range(..from.len(), to);
+                self.ids.insert(path.clone(), *ino);
+            }
+        }
+        sync_parent(&dst)?;
+        sync_parent(&src)?;
+        drop(active);
+        if let Some(r) = prior {
+            self.retire(&r)
+        }
+        Ok(())
+    }
+}
+
+fn done(reply: ReplyEmpty, r: io::Result<()>) {
+    match r {
+        Ok(()) => reply.ok(),
+        Err(e) => reply.error(e.into()),
+    }
+}
+
+impl Mount {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().unwrap()
+    }
+    fn sync(&self, ino: INodeNo) -> io::Result<()> {
+        let mut s = self.state();
+        let name = s.path(ino)?;
+        s.commit(&name)
+    }
+}
+
+impl Filesystem for Mount {
+    fn init(&mut self, _: &Request, cfg: &mut KernelConfig) -> io::Result<()> {
+        let _ = cfg.set_max_write(BLOCK as u32);
+        let _ = cfg.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
+        Ok(())
+    }
+    fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let mut s = self.state();
+        match s.child(parent, name).and_then(|p| s.lookup(p)) {
+            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+    fn forget(&self, _: &Request, ino: INodeNo, n: u64) {
+        self.state().forget(ino, n)
+    }
+    fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        let s = self.state();
+        match s.path(ino).and_then(|p| s.attr(ino, &p)) {
+            Ok(attr) => reply.attr(&TTL, &attr),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+    fn setattr(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        c: SetAttr,
+        _: Option<FileHandle>,
+        _: bool,
+        reply: ReplyAttr,
+    ) {
+        let mut s = self.state();
+        let result = (|| {
+            let name = s.path(ino)?;
+            if c.uid.is_some() || c.gid.is_some() || c.mode.is_some() {
+                return Err(err(libc::ENOTSUP));
+            }
+            if let Some(size) = c.size {
+                let temp = !s.open.contains_key(&name);
+                if temp {
+                    s.open(&name, false, false)?;
+                }
+                let res = s.resize(&name, size);
+                if temp {
+                    let res = res.and_then(|_| s.commit(&name));
+                    s.close(&name);
+                    res?;
+                } else {
+                    res?;
+                }
+            }
+            if c.atime.is_some() || c.mtime.is_some() {
+                let time = |t| match t {
+                    TimeOrNow::SpecificTime(v) => v,
+                    TimeOrNow::Now => SystemTime::now(),
+                };
+                let mut t = fs::FileTimes::new();
+                if let Some(a) = c.atime {
+                    t = t.set_accessed(time(a));
+                }
+                if let Some(m) = c.mtime {
+                    t = t.set_modified(time(m));
+                }
+                if let Some(tmp) = s.open.get(&name).and_then(|h| h.stage.as_ref()) {
+                    tmp.as_file().set_times(t)?;
+                } else {
+                    File::open(s.root.join(&name))?.set_times(t)?;
+                }
+            }
+            s.attr(ino, &name)
+        })();
+        match result {
+            Ok(attr) => reply.attr(&TTL, &attr),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+    fn readdir(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
+        let s = self.state();
+        let r = (|| -> io::Result<()> {
+            let dir = s.path(ino)?;
+            let parent = Path::new(&dir)
+                .parent()
+                .and_then(|p| s.ids.get(p.to_str()?))
+                .copied()
+                .unwrap_or(INodeNo::ROOT);
+            let mut pos = 0;
+            let mut add = |id, kind, name: &str| {
+                pos += 1;
+                pos > offset && reply.add(id, pos, kind, name)
+            };
+            if add(ino, FileType::Directory, ".") || add(parent, FileType::Directory, "..") {
+                return Ok(());
+            }
+            for e in fs::read_dir(s.root.join(&dir))? {
+                let e = e?;
+                let name = s.child(ino, &e.file_name())?;
+                let kind = if e.file_type()?.is_dir() {
+                    FileType::Directory
+                } else {
+                    FileType::RegularFile
+                };
+                let id = s.ids.get(&name).copied().unwrap_or(INodeNo(0));
+                if add(id, kind, e.file_name().to_str().unwrap()) {
+                    return Ok(());
+                }
+            }
+            for (p, h) in &s.open {
+                let (parent, leaf) = p.rsplit_once('/').unwrap_or(("", p));
+                if h.base.is_none() && parent == dir && add(s.ids[p], FileType::RegularFile, leaf) {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        match r {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+    fn mkdir(
+        &self,
+        _: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        _: Mode,
+        _: Mode,
+        _: Owner,
+        _: &[SecurityContext<'_>],
+        reply: ReplyEntry,
+    ) {
+        let mut s = self.state();
+        let result = (|| {
+            let p = s.child(parent, name)?;
+            s.vacant(&p)?;
+            let path = s.root.join(&p);
+            fs::create_dir(&path)?;
+            sync_parent(&path)?;
+            s.lookup(p)
+        })();
+        match result {
+            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+    fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let mut s = self.state();
+        done(
+            reply,
+            s.child(parent, name).and_then(|n| s.remove(&n, true)),
+        )
+    }
+    fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let mut s = self.state();
+        done(
+            reply,
+            s.child(parent, name).and_then(|n| s.remove(&n, false)),
+        )
+    }
+    fn rename(
+        &self,
+        _: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        flags: RenameFlags,
+        _: Option<Owner>,
+        reply: ReplyEmpty,
+    ) {
+        let mut s = self.state();
+        done(
+            reply,
+            (|| {
+                let from = s.child(parent, name)?;
+                let to = s.child(newparent, newname)?;
+                s.rename(&from, &to, flags)
+            })(),
+        )
+    }
+    fn create(
+        &self,
+        _: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        _: Mode,
+        _: Mode,
+        _: OpenFlags,
+        _: bool,
+        _: Owner,
+        _: &[SecurityContext<'_>],
+        reply: ReplyCreate,
+    ) {
+        let mut s = self.state();
+        let res = (|| {
+            let n = s.child(parent, name)?;
+            s.open(&n, true, true)?;
+            s.lookup(n)
+        })();
+        match res {
+            Ok(a) => reply.created(&TTL, &a, Generation(0), FileHandle(a.ino.0), DIRECT),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+    fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
+        let mut s = self.state();
+        match s
+            .path(ino)
+            .and_then(|p| s.open(&p, false, flags.0 & libc::O_TRUNC != 0))
+        {
+            Ok(()) => reply.opened(FileHandle(ino.0), DIRECT),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+    fn read(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        off: u64,
+        n: u32,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        let mut s = self.state();
+        match s.path(ino).and_then(|p| s.read(&p, off, n)) {
+            Ok(b) => reply.data(&b),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+    fn write(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        off: u64,
+        data: &[u8],
+        _: WriteFlags,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        let mut s = self.state();
+        match s.path(ino).and_then(|p| s.write(&p, off, data)) {
+            Ok(()) => reply.written(data.len() as u32),
+            Err(e) => reply.error(e.into()),
+        }
+    }
+    fn flush(&self, _: &Request, ino: INodeNo, _: FileHandle, _: LockOwner, reply: ReplyEmpty) {
+        done(reply, self.sync(ino))
+    }
+    fn fsync(&self, _: &Request, ino: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
+        done(reply, self.sync(ino))
+    }
+    fn release(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        _: bool,
+        reply: ReplyEmpty,
+    ) {
+        let mut s = self.state();
+        done(reply, s.path(ino).map(|n| s.close(&n)))
+    }
+    fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
+        let mut s = self.state();
+        for link in &mut s.links {
+            if link.refreshed.elapsed().as_secs() >= 10 && link.refresh().is_err() {
+                link.node.writable = false;
+            }
+        }
+        let total = s.links.iter().map(|l| l.capacity / 4096).sum();
+        let free = s
+            .links
+            .iter()
+            .filter(|l| l.node.writable)
+            .map(|l| l.node.available_bytes.min(l.node.write_budget_bytes) / 4096)
+            .sum();
+        reply.statfs(total, free, free, 0, 0, 4096, 255, 4096)
+    }
+}

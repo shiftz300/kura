@@ -1,0 +1,174 @@
+//! Advisory placement for new, bounded, whole-file writes. No I/O or allocation.
+//! A decision is not a reservation. The caller owns admission and file identity.
+#![forbid(unsafe_code)]
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Medium {
+    Ssd,
+    Hdd,
+}
+
+/// Estimate for one path from a particular writer to a storage node.
+#[derive(Clone, Copy, Debug)]
+pub struct Profile {
+    /// Sustained payload throughput excluding queue, setup and sync time.
+    pub bytes_per_second: u64,
+    pub setup_us: u64,
+    /// None if the path cannot provide an explicit commit barrier.
+    pub sync_us: Option<u64>,
+}
+
+// Give regressions half the weight, improvements a quarter. Round towards
+// the sample so small differences eventually converge.
+fn smooth(old: u64, sample: u64, worse: bool) -> u64 {
+    let step = old.abs_diff(sample).div_ceil(if worse { 2 } else { 4 });
+    if sample > old { old + step } else { old - step }
+}
+
+impl Profile {
+    /// Feed a successful, sustained transfer window, never an individual tiny write.
+    pub fn observe_transfer(&mut self, bytes: u64, elapsed_us: u64) {
+        if bytes == 0 || elapsed_us == 0 {
+            return;
+        }
+        let rate = (u128::from(bytes) * 1_000_000 / u128::from(elapsed_us))
+            .clamp(1, u128::from(u64::MAX)) as u64;
+        let old = self.bytes_per_second;
+        self.bytes_per_second = if old == 0 {
+            rate
+        } else {
+            smooth(old, rate, rate < old)
+        };
+    }
+
+    pub fn observe_setup(&mut self, elapsed_us: u64) {
+        self.setup_us = smooth(self.setup_us, elapsed_us, elapsed_us > self.setup_us);
+    }
+
+    /// Sampling cannot grant a capability the node did not advertise.
+    pub fn observe_sync(&mut self, elapsed_us: u64) {
+        if let Some(old) = self.sync_us {
+            self.sync_us = Some(smooth(old, elapsed_us, elapsed_us > old));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Node {
+    pub id: u64,
+    pub medium: Medium,
+    /// False for offline, read-only, unhealthy or incorrectly mounted paths.
+    pub writable: bool,
+    /// Exclusive expiry on the router's local monotonic clock.
+    pub expires_ms: u64,
+    /// After quota, free-space reserve and outstanding allocations.
+    pub available_bytes: u64,
+    /// Remaining allowance for new writes, or u64::MAX for no limit.
+    pub write_budget_bytes: u64,
+    pub queue_us: u64,
+    pub profile: Profile,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Hint {
+    Auto,
+    Latency,
+    Bulk,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Write {
+    /// Declared size or a guaranteed upper bound.
+    pub bytes: u64,
+    pub sync: bool,
+    pub hint: Hint,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Policy {
+    pub small_bytes: u64,
+    pub ssd_slack_us: u64,
+    pub hdd_slack_percent: u8,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            small_bytes: 1 << 20,
+            ssd_slack_us: 2_000,
+            hdd_slack_percent: 20,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub id: u64,
+    pub medium: Medium,
+    pub eta_us: u128,
+}
+
+impl Policy {
+    /// Scan distinct node IDs once. Pass the writer's available ingress rate
+    /// (bytes/s), not the sum of node link speeds. Zero means no path.
+    pub fn choose(
+        &self,
+        nodes: &[Node],
+        now_ms: u64,
+        ingress_bytes_per_second: u64,
+        write: Write,
+    ) -> Option<Choice> {
+        let prefer_ssd = match write.hint {
+            Hint::Auto => write.bytes <= self.small_bytes,
+            Hint::Latency => true,
+            Hint::Bulk => false,
+        };
+        let mut ssd = None;
+        let mut hdd = None;
+        for node in nodes {
+            let rate = ingress_bytes_per_second.min(node.profile.bytes_per_second);
+            if !node.writable
+                || now_ms >= node.expires_ms
+                || rate == 0
+                || write.bytes > node.available_bytes
+                || write.bytes > node.write_budget_bytes
+            {
+                continue;
+            }
+            let sync_us = if write.sync {
+                let Some(cost) = node.profile.sync_us else {
+                    continue;
+                };
+                cost
+            } else {
+                0
+            };
+            let eta_us = u128::from(node.queue_us)
+                + u128::from(node.profile.setup_us)
+                + (u128::from(write.bytes) * 1_000_000).div_ceil(u128::from(rate))
+                + u128::from(sync_us);
+            let best = match node.medium {
+                Medium::Ssd => &mut ssd,
+                Medium::Hdd => &mut hdd,
+            };
+            if best.is_none_or(|prev: Choice| (eta_us, node.id) < (prev.eta_us, prev.id)) {
+                *best = Some(Choice {
+                    id: node.id,
+                    medium: node.medium,
+                    eta_us,
+                });
+            }
+        }
+        match (ssd, hdd) {
+            (Some(s), Some(h)) => {
+                let use_ssd = if prefer_ssd {
+                    s.eta_us <= h.eta_us + u128::from(self.ssd_slack_us)
+                } else {
+                    h.eta_us * 100 > s.eta_us * (100 + u128::from(self.hdd_slack_percent))
+                };
+                Some(if use_ssd { s } else { h })
+            }
+            _ => ssd.or(hdd),
+        }
+    }
+}

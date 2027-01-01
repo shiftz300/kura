@@ -1,9 +1,9 @@
 use std::{env, io, net::ToSocketAddrs, path::PathBuf, time::Instant};
 
-const USAGE: &str = "kura-fetch [--sha256 HEX] HOST:PORT NEW_FILE";
+const USAGE: &str = "kura fetch [--sha256 HEX] HOST:PORT NEW_FILE";
 
-fn run() -> io::Result<()> {
-    let mut args = env::args_os().skip(1);
+pub fn run() -> io::Result<()> {
+    let mut args = env::args_os().skip(2);
     let mut address = args.next();
     if address
         .as_deref()
@@ -51,14 +51,4 @@ fn run() -> io::Result<()> {
     }
     println!();
     Ok(())
-}
-
-fn main() -> std::process::ExitCode {
-    match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("kura-fetch: {e}");
-            std::process::ExitCode::FAILURE
-        }
-    }
 }

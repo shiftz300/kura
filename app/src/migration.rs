@@ -1,0 +1,254 @@
+//! One cold file per pass. The mount and CLI share the same volume protocol.
+use crate::{
+    pool::{Record, lock, logical, record, walk},
+    session::{Session, mib, targets},
+    wire::*,
+};
+use kura::router::{Hint, Medium, Policy, Write as Request};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    io::{self, Write},
+    path::Path,
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
+
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub ingress: u64,
+    pub interval: u64,
+    pub cold: u64,
+    pub minimum: u64,
+}
+
+impl Options {
+    pub fn parse(args: &[String]) -> io::Result<Self> {
+        let mut o = Self {
+            ingress: 90 * MIB,
+            interval: 60,
+            cold: 86400,
+            minimum: 64 * MIB,
+        };
+        for a in args {
+            match a.split_once('=') {
+                Some(("--cold-secs", n)) => o.cold = number(n)?,
+                Some(("--min-mib", n)) => o.minimum = mib(n)?,
+                Some(("--interval-secs", n)) => o.interval = number(n)?,
+                Some(("--ingress-mib", n)) => o.ingress = mib(n)?,
+                _ => return Err(io::Error::other("invalid pool option")),
+            }
+        }
+        check(o.ingress > 0, "zero ingress")?;
+        Ok(o)
+    }
+}
+
+pub type Active = Mutex<HashSet<String>>;
+
+pub fn key() -> io::Result<String> {
+    Ok(format!(
+        "kura-{:016x}",
+        getrandom::u64().map_err(io::Error::other)?
+    ))
+}
+
+pub fn replace(
+    root: &Path,
+    path: &Path,
+    text: &str,
+    times: Option<fs::FileTimes>,
+) -> io::Result<()> {
+    let parent = path.parent().unwrap();
+    let mut f = tempfile::NamedTempFile::new_in(root)?;
+    writeln!(f, "{text}")?;
+    if let Some(t) = times {
+        f.as_file().set_times(t)?;
+    }
+    f.as_file().sync_all()?;
+    f.persist(path).map_err(|e| e.error)?;
+    File::open(parent)?.sync_all()
+}
+
+pub fn pick(sessions: &mut [Session], size: u64, ingress: u64) -> io::Result<&mut Session> {
+    let mut candidates = Vec::new();
+    for s in &mut *sessions {
+        if s.refreshed.elapsed() >= Duration::from_secs(10) && s.refresh().is_err() {
+            s.node.writable = false;
+        }
+        candidates.push(s.node);
+    }
+    let choice = Policy::default()
+        .choose(
+            &candidates,
+            0,
+            ingress,
+            Request {
+                bytes: size,
+                sync: true,
+                hint: Hint::Auto,
+            },
+        )
+        .ok_or_else(|| io::Error::from(io::ErrorKind::StorageFull))?;
+    Ok(sessions
+        .iter_mut()
+        .find(|s| s.node.id == choice.id)
+        .unwrap())
+}
+
+fn cold(path: &Path, age: u64) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    // Zero disables cooling, including when filesystem timestamps are
+    // rounded slightly ahead of the coordinator clock.
+    if age == 0 {
+        return Ok(meta.is_file());
+    }
+    Ok(meta.is_file()
+        && SystemTime::now()
+            .duration_since(meta.accessed()?.max(meta.modified()?))
+            .is_ok_and(|t| t.as_secs() >= age))
+}
+
+fn forget_journal(root: &Path) -> io::Result<()> {
+    fs::remove_file(root.join("moving"))?;
+    File::open(root)?.sync_all()
+}
+
+// If a crash straddles the atomic receipt change, the receipt decides which
+// copy to keep. Verify the survivor before discarding any other data.
+pub fn resume(pool: &str) -> io::Result<()> {
+    let root = Path::new(pool);
+    let journal = root.join("moving");
+    if !journal.try_exists()? {
+        return Ok(());
+    }
+    let text = fs::read_to_string(journal)?;
+    let mut lines = text.lines();
+    let name = lines.next().unwrap_or("");
+    logical(name)?;
+    let a = Record::parse(lines.next().unwrap_or(""), name)?;
+    let b = Record::parse(lines.next().unwrap_or(""), name)?;
+    check(
+        a.id != b.id && a.hash == b.hash && a.size == b.size,
+        "invalid move journal",
+    )?;
+    let current = record(pool, name)?;
+    let stale = if current == a {
+        b
+    } else {
+        check(current == b, "move journal conflict")?;
+        a
+    };
+    current
+        .session(pool)?
+        .checked(&current.key, &current.hash, false)?;
+    stale
+        .session(pool)?
+        .checked(&stale.key, &stale.hash, true)?;
+    forget_journal(root)
+}
+
+pub fn once(pool: &str, opts: Options) -> io::Result<()> {
+    let _lock = lock(pool)?;
+    resume(pool)?;
+    let mut disks = Vec::new();
+    cycle(
+        pool,
+        opts,
+        &Active::default(),
+        &mut disks,
+        &mut HashMap::new(),
+    )
+}
+
+pub fn cycle(
+    pool: &str,
+    opts: Options,
+    active: &Active,
+    disks: &mut Vec<Session>,
+    sources: &mut HashMap<u64, Session>,
+) -> io::Result<()> {
+    let root = Path::new(pool);
+    check(
+        !root.join("moving").try_exists()?,
+        "unfinished move, run migrate after unmount",
+    )?;
+    let nodes = targets(pool)?;
+    let flash: HashSet<_> = nodes
+        .iter()
+        .filter(|t| t.medium == Medium::Ssd)
+        .map(|t| t.id)
+        .collect();
+    if flash.is_empty() || !nodes.iter().any(|t| t.medium == Medium::Hdd) {
+        return Ok(());
+    }
+    let mut candidate = None;
+    let files = root.join("files");
+    walk(&files, "", &mut |name| {
+        if active.lock().unwrap().contains(name)
+            || !cold(&files.join(name), opts.cold)?
+            || root.join("pending").join(name).try_exists()?
+        {
+            return Ok(false);
+        }
+        let r = record(pool, name)?;
+        if flash.contains(&r.id) && r.size >= opts.minimum {
+            candidate = Some((name.to_string(), r));
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    let Some((name, old)) = candidate else {
+        return Ok(());
+    };
+    if disks.is_empty() {
+        disks.extend(
+            nodes
+                .iter()
+                .filter(|t| t.medium == Medium::Hdd)
+                .filter_map(|t| t.shared().ok()),
+        );
+    }
+    let dst = pick(disks, old.size, opts.ingress)?;
+    dst.migration = true;
+    let src = old.reader(pool, sources)?;
+    let new = Record {
+        id: dst.node.id,
+        key: key()?,
+        ..old.clone()
+    };
+    src.begin_read(&old.key, old.size, false)?;
+    dst.upload(&new.key, old.size, &mut src.input, |hash| {
+        check(hash == old.hash, "migration checksum mismatch")?;
+        // The destination has not published anything yet. Persist both names
+        // before allowing the worker to commit, including across a lost ACK.
+        replace(
+            root,
+            &root.join("moving"),
+            &format!("{name}\n{}\n{}", old.encode(), new.encode()),
+            None,
+        )
+    })?;
+    dst.checked(&new.key, &old.hash, false)?;
+    let path = files.join(&name);
+    {
+        let busy = active.lock().unwrap();
+        if busy.contains(&name)
+            || !record(pool, &name).is_ok_and(|r| r == old)
+            || !cold(&path, opts.cold)?
+        {
+            drop(busy);
+            dst.checked(&new.key, &new.hash, true)?;
+            return forget_journal(root);
+        }
+        let meta = fs::metadata(&path)?;
+        let times = fs::FileTimes::new()
+            .set_modified(meta.modified()?)
+            .set_accessed(meta.accessed()?);
+        replace(root, &path, &new.encode(), Some(times))?;
+    }
+    src.checked(&old.key, &old.hash, true)?;
+    forget_journal(root)?;
+    eprintln!("moved {name} {} -> {} ({} bytes)", old.id, new.id, old.size);
+    Ok(())
+}

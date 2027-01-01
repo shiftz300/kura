@@ -1,0 +1,86 @@
+//! One executable for user commands, the mount, and SSH stdio workers.
+#![forbid(unsafe_code)]
+
+mod fetch;
+#[cfg(unix)]
+mod migration;
+#[cfg(target_os = "linux")]
+mod mount;
+mod object;
+#[cfg(unix)]
+mod pool;
+mod probe;
+#[cfg(unix)]
+mod session;
+#[cfg(unix)]
+mod wire;
+#[cfg(unix)]
+mod worker;
+
+use std::{env, io};
+
+fn help() {
+    println!(
+        "kura {}\n  kura fetch [--sha256 HEX] HOST:PORT NEW_FILE\n  kura object HOST:PORT stat|get|put KEY [FILE]\n  kura probe DIRECTORY [max-call-bytes]",
+        env!("CARGO_PKG_VERSION")
+    );
+    #[cfg(unix)]
+    println!(
+        "  kura init NEW_VOLUME\n  kura status|list POOL\n  kura put POOL INGRESS_MiB_s FILE...\n  kura get POOL NAME NEW_DEST [NAME NEW_DEST ...]\n  kura recover POOL NAME\n  kura migrate POOL [options]"
+    );
+    #[cfg(target_os = "linux")]
+    println!("  kura mount POOL DIRECTORY [options]");
+    #[cfg(unix)]
+    println!("  --cold-secs=N --min-mib=N --interval-secs=N --ingress-mib=N");
+}
+
+fn main() -> io::Result<()> {
+    match env::args_os().nth(1).as_deref().and_then(|s| s.to_str()) {
+        None | Some("--help" | "-h") => {
+            help();
+            Ok(())
+        }
+        Some("--version" | "-V") => {
+            println!("kura {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("fetch") => fetch::run(),
+        Some("object") => object::run(),
+        Some("probe") => probe::run(),
+        #[cfg(unix)]
+        Some(_) => {
+            let args: Vec<_> = env::args_os()
+                .skip(1)
+                .map(|a| {
+                    a.into_string()
+                        .map_err(|_| io::Error::other("expected UTF-8"))
+                })
+                .collect::<io::Result<_>>()?;
+            match args.as_slice() {
+                [op, root] if op == "init" => worker::init(root),
+                [op, root, id] if op == "serve" || op == "serve-shared" => {
+                    worker::serve(root, id, op == "serve-shared")
+                }
+                [op, p, rest @ ..] if op == "migrate" => {
+                    migration::once(p, migration::Options::parse(rest)?)
+                }
+                #[cfg(target_os = "linux")]
+                [op, p, dir, rest @ ..] if op == "mount" => {
+                    mount::run(p, dir, migration::Options::parse(rest)?)
+                }
+                [op, p] if op == "list" => pool::list(p),
+                [op, p] if op == "status" => pool::status(p),
+                [op, p, rate, files @ ..] if op == "put" && !files.is_empty() => {
+                    pool::put(p, rate, files)
+                }
+                [op, p, pairs @ ..] if op == "get" => pool::get(p, pairs),
+                [op, p, name] if op == "recover" => pool::recover(p, name),
+                _ => Err(io::Error::other(
+                    "invalid command or arguments, see kura --help",
+                )),
+            }
+        }
+        #[cfg(not(unix))]
+        _ => Err(io::Error::other("unsupported command, see kura --help")),
+    }
+}

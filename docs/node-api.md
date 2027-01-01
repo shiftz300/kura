@@ -50,9 +50,9 @@ objects
 在 USB 串口输入 `objects`。节点建立临时 WPA2 接入点，并在 USB 输出 `OBJECT_READY`、地址、端口和本次会话的 64 个十六进制字符组成的密钥。把密钥放入客户端环境变量 `KURA_OBJECT_KEY`。例如在 macOS 的 zsh 中执行 `read -rs 'KURA_OBJECT_KEY?Session key: '; export KURA_OBJECT_KEY` 后粘贴密钥。每次重新启动对象服务都使用新的密钥。设备一次运行文件发布或对象服务中的一种，USB 输入 `stop` 可退出当前模式。
 
 ```sh
-kura-object 192.168.4.1:9042 put preset-a ./preset.bin
-kura-object 192.168.4.1:9042 stat preset-a
-kura-object 192.168.4.1:9042 get preset-a ./downloaded-preset.bin
+kura object 192.168.4.1:9042 put preset-a ./preset.bin
+kura object 192.168.4.1:9042 stat preset-a
+kura object 192.168.4.1:9042 get preset-a ./downloaded-preset.bin
 ```
 
 对象使用 1–32 字节小写键、大小不超过 16 MiB，每次可以暂存一个上传事务。首次创建和更新沿用同一个 `put`，客户端自动取得旧代并提交，提交后重新下载并比较 SHA-256。远程客户端只能访问专用对象目录。KUD1 的 `serve /path` 仍以只读形式发布普通文件。在现有无线网测试时可通过 USB 发送 `objects-lan SSID_HEX PASSWORD_HEX`，参数为原始字节的十六进制编码。[KOW1 报文与事务约定](object-protocol.md)
@@ -75,19 +75,19 @@ kura-object 192.168.4.1:9042 get preset-a ./downloaded-preset.bin
 ## 从桌面验证
 
 ```sh
-kura-fetch 192.168.4.1:9042 ./download.bin
+kura fetch 192.168.4.1:9042 ./download.bin
 ```
 
-地址以节点实际输出为准。有源文件的 SHA-256 时，使用 `kura-fetch --sha256 HEX HOST:PORT NEW_FILE`。设备一次只发布一个资源。适合可信设备间的本地连接，UDP 协议本身以发布代号区分会话。
+地址以节点实际输出为准。有源文件的 SHA-256 时，使用 `kura fetch --sha256 HEX HOST:PORT NEW_FILE`。设备一次只发布一个资源。适合可信设备间的本地连接，UDP 协议本身以发布代号区分会话。
 
 ### 同一次开机验收 AP 与 STA
 
-在桌面仓库运行 `cargo build --release -p kura-client`，安装 Python 的 `pyserial`，然后打开终端。CYD 应运行 `cyd_monitor` 固件、插好可写卡且服务空闲。
+在桌面仓库运行 `cargo build --release -p kura`，安装 Python 的 `pyserial`，然后打开终端。CYD 应运行 `cyd_monitor` 固件、插好可写卡且服务空闲。
 
 ```sh
 python3 bench/wifi_modes.py /dev/cu.usbserial-XXXX mode-switch.csv
 ```
 
-默认按 STA → AP → STA 顺序测试。`--modes sta` 可只测现有局域网，`--modes ap sta ap` 可从热点开始。串口全程保持打开。脚本在每种模式下使用 `kura-object` 上传和下载 8193 字节（`--bytes` 可调），核对 SHA-256，再通过 `kura-fetch` 下载所有权标记 `/KURA/objects/OWNER.KUR` 并验证其内容。每轮复用本次测试新建的随机 `wifi-…` 对象，检查上一轮的对象代号；该测试对象会保留在卡上。完成每轮后检查节点已经下线且监控周期和启动计时连续。CSV 仅记录成功的传输、模式、测试键、字节数、校验值和客户端耗时，退出状态反映总体是否通过。
+默认按 STA → AP → STA 顺序测试。`--modes sta` 可只测现有局域网，`--modes ap sta ap` 可从热点开始。串口全程保持打开。脚本在每种模式下使用 `kura object` 上传和下载 8193 字节（`--bytes` 可调），核对 SHA-256，再通过 `kura fetch` 下载所有权标记 `/KURA/objects/OWNER.KUR` 并验证其内容。每轮复用本次测试新建的随机 `wifi-…` 对象，检查上一轮的对象代号；该测试对象会保留在卡上。完成每轮后检查节点已经下线且监控周期和启动计时连续。CSV 仅记录成功的传输、模式、测试键、字节数、校验值和客户端耗时，退出状态反映总体是否通过。
 
 STA 的 SSID 和口令在终端输入。脚本检查 KUD1 和 KOW1 共用保存的热点口令，且切换服务、AP 和 STA 后对象密钥保持一致。它提示测试人员连接 `Kura-CYD`、传输结束后恢复原网络，一轮 AP 验收包含两次连接。测试台可以用 `--host-hook /absolute/path/to/program` 指定自有网络控制程序。脚本以 `join` 或 `restore` 作为其唯一参数，通过标准输入传 JSON。`join` 收到 `ssid` 和 `password`，应在主机获得可达板子的路由后返回；`restore` 收到 `{}`，应恢复测试前的连接。脚本会在传输失败时同样请求恢复，未指定 hook 时所有网络切换均由操作人员完成。
