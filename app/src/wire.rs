@@ -4,7 +4,9 @@ use std::io::{self, BufRead, Read, Write};
 pub const MIB: u64 = 1 << 20;
 pub const MAX_EXTENTS: usize = 1024;
 pub const BLOCK: usize = 256 << 10;
-pub const VERSION: &str = "KURA4";
+pub const VERSION: &str = "KURA5";
+pub const PACK_FILES: usize = 32;
+pub const PACK_BYTES: u64 = 4 * MIB;
 
 pub fn check(ok: bool, why: &str) -> io::Result<()> {
     if ok {

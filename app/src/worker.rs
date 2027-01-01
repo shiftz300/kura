@@ -61,12 +61,13 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
         .read(true)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(MARKER)?;
-    if shared {
-        marker.try_lock_shared()
-    } else {
-        marker.try_lock()
+    // Keep the identity pinned even while a CLI import is running. Published
+    // versions are immutable, so pure readers need no writer reservation.
+    marker.try_lock_shared().map_err(io::Error::other)?;
+    let mut reserved = !shared;
+    if reserved {
+        dir.try_lock().map_err(io::Error::other)?;
     }
-    .map_err(io::Error::other)?;
     expect(&mut io::BufReader::new(&marker), id)?;
     let stat = rustix::fs::fstatvfs(&dir)?;
     let capacity = stat.f_blocks.saturating_mul(stat.f_frsize);
@@ -79,6 +80,18 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
         // This permission only covers the immediate post-patch cleanup.
         let previous = cache.retire.take();
         let request = line(&mut input)?;
+        // A mount and its mover can write together under the catalog lock.
+        // Any mutating command needs the shared directory reservation and
+        // cannot enter while an independent importer owns it exclusively.
+        if !reserved
+            && !matches!(
+                request.split(' ').next(),
+                Some("STAT" | "GET" | "READ" | "CHECK" | "RECOVER")
+            )
+        {
+            dir.try_lock_shared().map_err(io::Error::other)?;
+            reserved = true;
+        }
         if request == "STAT" {
             send(input.get_mut(), &free(&dir)?.to_string())?;
         } else if let Some(args) = request.strip_prefix("READ ") {
@@ -154,10 +167,15 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
                 dir.sync_all()?;
             }
             send(input.get_mut(), &format!("DATA {size}"))?;
-            check(
-                io::copy(&mut std::io::Read::take(file, size), input.get_mut())? == size,
-                "file changed during read",
-            )?;
+            let mut file = file;
+            let mut left = size;
+            let mut buf = vec![0; left.min(BLOCK as u64) as usize];
+            while left != 0 {
+                let n = left.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..n])?;
+                input.get_mut().write_all(&buf[..n])?;
+                left -= n as u64;
+            }
             input.get_mut().flush()?;
         } else if let Some(args) = request
             .strip_prefix("PATCH ")
@@ -169,9 +187,13 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
                 Kind::Sha256
             };
             patch(&dir, &mut input, args, kind, &mut cache)?;
+        } else if let Some(args) = request.strip_prefix("PACK ") {
+            receive_pack(&dir, &mut input, args)?;
         } else if let Some(args) = request
             .strip_prefix("PUT ")
             .or_else(|| request.strip_prefix("BPUT "))
+            .or_else(|| request.strip_prefix("HPUT "))
+            .or_else(|| request.strip_prefix("BHPUT "))
             .or_else(|| request.strip_prefix("BCLONE "))
         {
             let (stage, args) = if request.starts_with("BCLONE ") {
@@ -182,9 +204,11 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
                     .split_once(' ')
                     .ok_or_else(|| io::Error::other("missing stage"))?;
                 name_ok(name.strip_prefix(".edit-").unwrap_or(""))?;
-                (Some((dir, name)), rest)
+                (Input::Clone(dir, name), rest)
+            } else if request.starts_with("HPUT ") || request.starts_with("BHPUT ") {
+                (Input::Rotating, args)
             } else {
-                (None, args)
+                (Input::Stream, args)
             };
             let mut fields = args.splitn(3, ' ');
             let size = number(fields.next().unwrap_or(""))?;
@@ -230,26 +254,15 @@ fn clone_stage(dir: &File, name: &str, out: &File, size: u64) -> io::Result<()> 
     Ok(())
 }
 
-fn receive(
-    dir: &File,
+fn write_stream(
+    tmp: &File,
     input: &mut Channel,
-    name: &str,
     size: u64,
     kind: Kind,
-    _stage: Option<(&File, &str)>,
-    cache: &mut Cache,
-) -> io::Result<()> {
-    let tmp = tempfile::Builder::new()
-        .prefix(".kura-stage-")
-        .tempfile_in(".")?;
-    #[cfg(target_os = "linux")]
-    let cloned =
-        _stage.is_some_and(|(dir, name)| clone_stage(dir, name, tmp.as_file(), size).is_ok());
-    #[cfg(not(target_os = "linux"))]
-    let cloned = false;
-    tmp.as_file().set_len(size)?;
+    _rotating: bool,
+) -> io::Result<String> {
     let epoch = Instant::now();
-    let device = FileDevice::open(tmp.path(), true)?;
+    let device = FileDevice::from_file(tmp.try_clone()?, true)?;
     let mut backend = Backend::open(
         device,
         Request {
@@ -260,14 +273,170 @@ fn receive(
         || epoch.elapsed().as_nanos() as u64,
     )
     .map_err(io::Error::other)?;
+    kind.stream(input, size, |off, data| {
+        backend.write_all_at(off, data).map_err(io::Error::other)?;
+        // Allow Linux to start writeback while the next window arrives.
+        // The hint applies only to complete ranges of this new temporary
+        // file. It cannot replace the final file and directory syncs.
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{Advice, fadvise};
+            let window = if size >= 32 * MIB { 8 * MIB } else { MIB };
+            let end = off + data.len() as u64;
+            if (size >= 32 * MIB || _rotating && size >= 2 * MIB)
+                && end.is_multiple_of(window)
+                && end < size
+            {
+                let _ = fadvise(
+                    tmp,
+                    end - window,
+                    std::num::NonZeroU64::new(window),
+                    Advice::DontNeed,
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+// Small files still need individual durability. Give
+// the filesystem up to four outstanding fsyncs to commit together.
+pub(super) fn sync_group<T: Sync>(files: &[(T, tempfile::NamedTempFile)]) -> io::Result<()> {
+    let sync = |part: &[(T, tempfile::NamedTempFile)]| {
+        part.iter().try_for_each(|(_, f)| f.as_file().sync_all())
+    };
+    if files.len() < 4 {
+        return sync(files);
+    }
+    std::thread::scope(|scope| {
+        let mut parts = files.chunks(files.len().div_ceil(4));
+        let first = parts.next().unwrap();
+        let handles: Vec<_> = parts.map(|part| scope.spawn(move || sync(part))).collect();
+        let result = sync(first);
+        for h in handles {
+            h.join()
+                .map_err(|_| io::Error::other("file sync panicked"))??;
+        }
+        result
+    })
+}
+
+// A pack coalesces control exchanges, not file identities. Each file
+// keeps its own checksum, sync barrier, physical key and recovery receipt.
+fn receive_pack(dir: &File, input: &mut Channel, args: &str) -> io::Result<()> {
+    let mut fields = args.splitn(3, ' ');
+    let count = number(fields.next().unwrap_or(""))?;
+    let floor = number(fields.next().unwrap_or(""))?;
+    let kind = match fields.next() {
+        Some("sha256") => Kind::Sha256,
+        Some("blake3") => Kind::Blake3,
+        _ => return Err(io::Error::other("invalid batch digest")),
+    };
+    check(
+        (2..=PACK_FILES as u64).contains(&count),
+        "invalid batch count",
+    )?;
+    let mut names = Vec::with_capacity(count as usize);
+    let mut total = 0;
+    for _ in 0..count {
+        let header = line(input)?;
+        let (len, name) = header
+            .split_once(' ')
+            .ok_or_else(|| io::Error::other("missing batch filename"))?;
+        let size = number(len)?;
+        name_ok(name)?;
+        check(
+            size <= MIB && total + size <= PACK_BYTES,
+            "invalid batch size",
+        )?;
+        check(
+            !names.iter().any(|(n, _)| n == name),
+            "duplicate batch filename",
+        )?;
+        total += size;
+        names.push((name.to_owned(), size));
+    }
+    if names
+        .iter()
+        .any(|(name, _)| fs::symlink_metadata(name).is_ok())
+    {
+        return send(input.get_mut(), "EXISTS");
+    }
+    let available = free(dir)?;
+    check(
+        available > 0 && available >= floor && total <= available - floor,
+        "insufficient space for batch",
+    )?;
+    send(input.get_mut(), "READY")?;
+    let mut staged = Vec::with_capacity(names.len());
+    let mut hashes = String::new();
+    for (name, size) in names {
+        let tmp = tempfile::Builder::new()
+            .prefix(".kura-stage-")
+            .tempfile_in(".")?;
+        tmp.as_file().set_len(size)?;
+        let hash = write_stream(tmp.as_file(), input, size, kind, false)?;
+        hashes.push_str(&hash);
+        hashes.push('\n');
+        staged.push((name, tmp));
+    }
+    input.get_mut().write_all(hashes.as_bytes())?;
+    input.get_mut().flush()?;
+    expect(input, "COMMIT")?;
+    // A failure after COMMIT leaves one pending receipt for each key.
+    sync_group(&staged)?;
+    for (name, tmp) in staged {
+        tmp.persist_noclobber(name).map_err(|e| e.error)?;
+    }
+    dir.sync_all()?;
+    send(input.get_mut(), &format!("DONE {}", free(dir)?))
+}
+
+enum Input<'a> {
+    Stream,
+    Rotating,
+    Clone(&'a File, &'a str),
+}
+
+fn receive(
+    dir: &File,
+    input: &mut Channel,
+    name: &str,
+    size: u64,
+    kind: Kind,
+    source: Input<'_>,
+    cache: &mut Cache,
+) -> io::Result<()> {
+    let tmp = tempfile::Builder::new()
+        .prefix(".kura-stage-")
+        .tempfile_in(".")?;
+    let cloned = match source {
+        Input::Clone(dir, name) => {
+            #[cfg(target_os = "linux")]
+            {
+                clone_stage(dir, name, tmp.as_file(), size).is_ok()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (dir, name);
+                false
+            }
+        }
+        _ => false,
+    };
+    tmp.as_file().set_len(size)?;
     let (hash, index) = if cloned {
         send(input.get_mut(), "CLONED")?;
         Index::scan(tmp.as_file(), size, kind)?
     } else {
         send(input.get_mut(), "READY")?;
-        let hash = kind.stream(&mut *input, size, |off, data| {
-            backend.write_all_at(off, data).map_err(io::Error::other)
-        })?;
+        let hash = write_stream(
+            tmp.as_file(),
+            input,
+            size,
+            kind,
+            matches!(source, Input::Rotating),
+        )?;
         (hash, None)
     };
     send(input.get_mut(), &hash)?;
@@ -277,7 +446,7 @@ fn receive(
         return send(input.get_mut(), "ABORTED");
     }
     check(decision == "COMMIT", "expected COMMIT")?;
-    backend.sync().map_err(io::Error::other)?;
+    tmp.as_file().sync_all()?;
     let published = tmp.persist_noclobber(name).map_err(|e| e.error)?;
     dir.sync_all()?;
     if let Some(index) = index {

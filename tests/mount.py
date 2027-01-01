@@ -141,16 +141,16 @@ def full_write_cost():
             with path.open("wb", buffering=0) as f:
                 assert f.write(data) == len(data)
                 os.fsync(f.fileno())
-            rates.append(round(32 / (time.monotonic() - t), 2))
-            writes.append(round((write_bytes(proc) - before) / (1 << 20), 2))
+            rates.append(round(len(data) / 1e6 / (time.monotonic() - t), 2))
+            writes.append(round((write_bytes(proc) - before) / 1e6, 2))
             assert path.read_bytes() == data
     for i in range(3):
         dest = base / f"export-{i}"
         run("get", catalog, f"full-{i}", dest)
         assert dest.read_bytes() == data
         dest.unlink()
-    print("full FUSE write MiB/s", rates, "median", statistics.median(rates),
-          "mount + workers /proc write_bytes MiB", writes)
+    print("full FUSE write MB/s", rates, "median", statistics.median(rates),
+          "mount + workers /proc write_bytes MB", writes)
 
 
 def random_write_cost():

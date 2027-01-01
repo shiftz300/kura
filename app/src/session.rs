@@ -53,6 +53,21 @@ pub fn mib(value: &str) -> io::Result<u64> {
         .ok_or_else(|| io::Error::other("size overflow"))
 }
 
+pub fn mb(value: &str) -> io::Result<u64> {
+    number(value)?
+        .checked_mul(1_000_000)
+        .ok_or_else(|| io::Error::other("rate overflow"))
+}
+
+// Explicit rates are decimal. Keep existing unqualified configuration values
+// byte-for-byte compatible with the estimates persisted in stats/.
+pub fn speed(value: &str) -> io::Result<u64> {
+    match value.strip_suffix("MB/s") {
+        Some(n) => mb(n),
+        None => mib(value),
+    }
+}
+
 pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
     let mut targets = Vec::new();
     let mut ids = HashSet::new();
@@ -62,9 +77,9 @@ pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
             continue;
         }
         let fields: Vec<_> = entry.split_whitespace().collect();
-        let [id, kind, speed, floor, budget, host, program, root] = fields[..] else {
+        let [id, kind, rate, floor, budget, host, program, root] = fields[..] else {
             return Err(io::Error::other(
-                "expected ID MEDIUM MiB/s FLOOR_MiB BUDGET_MiB HOST PROGRAM ROOT",
+                "expected ID MEDIUM RATE FLOOR_MiB BUDGET_MiB HOST PROGRAM ROOT (e.g. 90MB/s)",
             ));
         };
         let id = number(id)?;
@@ -74,7 +89,7 @@ pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
             "hdd" => Medium::Hdd,
             _ => return Err(io::Error::other("unknown medium")),
         };
-        let speed = mib(speed)?;
+        let speed = speed(rate)?;
         check(speed > 0, "invalid initial speed")?;
         check(
             root.starts_with('/'),
@@ -180,6 +195,7 @@ pub struct Session {
     dirty: [bool; 2],
     pub migration: bool,
     pub indexed: bool,
+    pub pack: bool,
     #[cfg(target_os = "linux")]
     pub patch_supported: bool,
 }
@@ -317,6 +333,7 @@ impl Target {
             dirty: [false; 2],
             migration: false,
             indexed: false,
+            pack: false,
             #[cfg(target_os = "linux")]
             patch_supported: false,
             refreshed: Instant::now(),
@@ -336,10 +353,11 @@ impl Target {
             .split_once(' ')
             .ok_or_else(|| io::Error::other("invalid hello"))?;
         check(
-            matches!(version, VERSION | "KURA3" | "KURA2"),
+            matches!(version, VERSION | "KURA4" | "KURA3" | "KURA2"),
             "unsupported protocol",
         )?;
-        state.indexed = version == VERSION;
+        state.pack = version == VERSION;
+        state.indexed = state.pack || version == "KURA4";
         #[cfg(target_os = "linux")]
         {
             state.patch_supported = version != "KURA2";
@@ -466,8 +484,36 @@ impl Session {
         recovery: bool,
     ) -> io::Result<()> {
         self.begin_read(name, size, recovery)?;
+        self.read_body(size, hash, |bytes| dest.write_all(bytes))
+    }
+
+    /// Send a bounded run of GET requests together. Existing workers already
+    /// return one length-delimited response per request, in order.
+    pub fn queue_reads(&mut self, records: &[&crate::pool::Record]) -> io::Result<()> {
+        let mut request = String::new();
+        for r in records {
+            name_ok(&r.key)?;
+            request.push_str(&format!("GET {} {}\n", r.size, r.key));
+        }
+        check(
+            request.len() <= 4096 && !records.is_empty(),
+            "invalid GET window",
+        )?;
+        self.read_request(|s| {
+            s.channel.get_mut().write_all(request.as_bytes())?;
+            s.channel.get_mut().flush()?;
+            expect(&mut s.channel, &format!("DATA {}", records[0].size))
+        })
+    }
+
+    pub fn read_body(
+        &mut self,
+        size: u64,
+        hash: &str,
+        mut accept: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let actual =
-            Kind::parse(hash)?.stream(&mut self.channel, size, |_, bytes| dest.write_all(bytes))?;
+            Kind::parse(hash)?.stream(&mut self.channel, size, |_, bytes| accept(bytes))?;
         check(actual == hash, "readback checksum mismatch")
     }
 
@@ -522,13 +568,23 @@ impl Session {
         let start = Instant::now();
         check(
             kind == Kind::Sha256 || self.indexed,
-            "target needs KURA4 to receive a BLAKE3 file",
+            "target needs KURA4 or newer to receive a BLAKE3 file",
         )?;
         let stage = stage.filter(|_| self.local() && self.shared && kind == Kind::Blake3);
         let request = if let Some(tmp) = stage {
             format!("BCLONE {tmp} {bytes} {} {name}", self.floor)
         } else {
-            let op = if kind == Kind::Sha256 { "PUT" } else { "BPUT" };
+            // The shorter writeback window is useful on a rotating disk
+            // even for medium-sized files. Older workers use normal PUT.
+            let eager = self.pack
+                && self.node.medium == Medium::Hdd
+                && (2 * MIB..32 * MIB).contains(&bytes);
+            let op = match (kind, eager) {
+                (Kind::Sha256, false) => "PUT",
+                (Kind::Blake3, false) => "BPUT",
+                (Kind::Sha256, true) => "HPUT",
+                (Kind::Blake3, true) => "BHPUT",
+            };
             format!("{op} {bytes} {} {name}", self.floor)
         };
         send(self.channel.get_mut(), &request)?;

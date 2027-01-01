@@ -37,3 +37,11 @@ tools/build-linux-musl.sh
 ```
 
 脚本按架构写入 `target/<架构>-unknown-linux-musl/release/kura` 并生成 `target/release/kura`。Actions 的两个 Linux 包仍使用对应 Ubuntu runner 上的原生构建。详见[实机验证说明](pool.md#迁移故障与局域网测试)。
+
+从 macOS 交叉编译时，若没有 ARM64 musl 头文件，脚本会为 ARM64 选用 BLAKE3 的可移植实现。若已有包含 `bits/alltypes.h` 的 AArch64 musl 头文件目录，可设置 `MUSL_ARM64_INCLUDE` 启用默认的 NEON 实现。这里只需要头文件，不会替换系统运行库。
+
+```sh
+MUSL_ARM64_INCLUDE=/path/to/aarch64-musl/usr/include tools/build-linux-musl.sh
+```
+
+本次验证使用 [musl 1.2.6 发布源码](https://musl.libc.org/releases.html)，比对了 [Buildroot 记录的源码包摘要](https://github.com/buildroot/buildroot/blob/master/package/musl/musl.hash)。在解压目录内执行 `make ARCH=aarch64 prefix=/usr DESTDIR="$PWD/stage" install-headers`，再使用生成的 `stage/usr/include` 目录。

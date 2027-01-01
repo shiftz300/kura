@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix="kura-lan-", dir=parent) as name:
                     f.seek(0)
                     for _ in range(32):
                         assert f.read(len(buf)) == buf
-                    print(32 / elapsed, flush=True)
+                    print(32 * len(buf) / 1e6 / elapsed, flush=True)
             elif op == "FS":
                 print(subprocess.check_output(["findmnt","-T",root,"-no","SOURCE,FSTYPE"],text=True).strip(),flush=True)
             else:
@@ -127,7 +127,7 @@ def patch_check(config, key, source):
     output = source[:off] + data + source[off+len(data):]
     new_digest = hashlib.sha256(output).hexdigest()
     with sp.Popen(args, stdin=sp.PIPE, stdout=sp.PIPE) as p:
-        assert p.stdout.readline().startswith(f"KURA4 {vid} ".encode())
+        assert p.stdout.readline().startswith(f"KURA5 {vid} ".encode())
         start = time.monotonic()
         command = f"PATCH {len(source)} {len(source)} {len(source)} 1 {512*MIB} {old_digest} new-version {key}"
         assert query(p, command) == "READY"
@@ -181,8 +181,8 @@ def compare_batches(args, current):
                     (pool / n).unlink()
                     (pool / (n + "-out")).unlink()
         for label, samples in times.items():
-            print(label, "mixed MiB/s median",
-                  round(sum(map(len, payloads)) / MIB / statistics.median(samples), 2))
+            print(label, "mixed MB/s median",
+                  round(sum(map(len, payloads)) / 1e6 / statistics.median(samples), 2))
 
 
 def main():
@@ -203,7 +203,7 @@ def main():
             proc, remote, vid = resources.enter_context(node(host, parent))
             nodes.append(proc)
             configs.append(f"{vid} {medium} 95 512 256 {host} {remote}/kura {remote}/vol\n")
-            print(host, "local 32MiB with fsync", [round(float(query(proc, "LOCAL")), 2) for _ in range(3)])
+            print(host, "local 33.55 MB with fsync, MB/s", [round(float(query(proc, "LOCAL")), 2) for _ in range(3)])
 
         def run(cmd, *argv):
             start = time.monotonic()
@@ -222,18 +222,18 @@ def main():
                 name = f"sample-{idx}-{seq}"
                 (root / name).write_bytes(data)
                 elapsed, text = run("put", "90", name)
-                uploads.append(len(data) / MIB / elapsed)
+                uploads.append(len(data) / 1e6 / elapsed)
                 fields = dict(pair.split("=", 1) for pair in text.split()[1:])
                 assert fields["id"] == line.split()[0] and fields["sha256"] == digest
-                rates.append(len(data) / MIB * 1e6 / int(fields["total_us"]))
+                rates.append(len(data) / int(fields["total_us"]))
                 elapsed, _ = run("get", name, "export")
-                gets.append(len(data) / MIB / elapsed)
+                gets.append(len(data) / 1e6 / elapsed)
                 assert (root / "export").read_bytes() == data
                 (root / "export").unlink()
                 (root / name).unlink()
             learned = (pool / "stats" / line.split()[0]).read_text().split()[3]
             assert f"Bps={learned} " in run("status")[1]
-            print(line.split()[1], "median MiB/s put(session), put(wall), get(wall)",
+            print(line.split()[1], "median MB/s put(session), put(wall), get(wall)",
                   round(statistics.median(rates), 2), round(statistics.median(uploads), 2),
                   round(statistics.median(gets), 2))
 
@@ -259,7 +259,7 @@ def main():
         for name, payload in batch.items():
             (root / name).write_bytes(payload)
         elapsed, _ = run("put", "90", *batch)
-        print("mixed batch wall MiB/s", round(sum(map(len, batch.values())) / MIB / elapsed, 2))
+        print("mixed batch wall MB/s", round(sum(map(len, batch.values())) / 1e6 / elapsed, 2))
         for name, payload in batch.items():
             run("get", name, "out-" + name)
             assert (root / ("out-" + name)).read_bytes() == payload

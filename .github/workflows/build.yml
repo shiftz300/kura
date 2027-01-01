@@ -48,6 +48,7 @@ jobs:
           ctest --test-dir build --output-on-failure
           python tests/fetch.py build
           python tests/pipeline.py target/release/kura
+          python tests/pack_crash.py target/release/kura
           python tests/migration_crash.py target/release/kura
           c++ -std=c++17 -O2 tests/touch_coords.cpp -o "$RUNNER_TEMP/touch-coords"
           "$RUNNER_TEMP/touch-coords"

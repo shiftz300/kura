@@ -2,7 +2,7 @@
 use crate::{
     checksum::Kind,
     pool::{Record, lock, logical, record, walk},
-    session::{Session, available, mib, targets},
+    session::{Session, available, mb, mib, targets},
     wire::*,
 };
 use kura::router::{Hint, Medium, Policy, Write as Request};
@@ -39,6 +39,7 @@ impl Options {
                 Some(("--min-mib", n)) => o.minimum = mib(n)?,
                 Some(("--promote-mib", n)) => o.promote = mib(n)?,
                 Some(("--interval-secs", n)) => o.interval = number(n)?,
+                Some(("--ingress-mb", n)) => o.ingress = mb(n)?,
                 Some(("--ingress-mib", n)) => o.ingress = mib(n)?,
                 _ => return Err(io::Error::other("invalid pool option")),
             }
@@ -250,7 +251,9 @@ pub fn cycle(
     }
     let kind = Kind::parse(&old.hash)?;
     if kind == Kind::Blake3 && !disks.iter().any(|s| s.node.medium == medium && s.indexed) {
-        return Err(io::Error::other("indexed files require a KURA4 target"));
+        return Err(io::Error::other(
+            "indexed files require a KURA4 or newer target",
+        ));
     }
     let dst = pick_for(disks, old.size, opts.ingress, kind, Some(medium))?;
     dst.migration = true;

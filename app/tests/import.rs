@@ -89,6 +89,33 @@ impl Pool {
 }
 
 #[test]
+fn explicit_decimal_rates_and_legacy_config() {
+    let p = Pool::new();
+    p.write(
+        "nodes",
+        format!(
+            "{} ssd 115MB/s 0 - - - {}\n{} hdd 40 0 - - - {}\n",
+            p.ssd,
+            p.path("flash").display(),
+            p.hdd,
+            p.path("disk").display()
+        ),
+    );
+    let status = success(p.cmd(&["status", "."]));
+    assert!(status.contains(" Bps=115000000 "));
+    assert!(status.contains(" Bps=41943040 "));
+    p.write("audio", b"hello");
+    for invalid in ["0MB/s", "18446744073709551615MB/s", "90Mb/s"] {
+        p.fail(&["put", ".", invalid, "audio"]);
+    }
+    success(p.cmd(&["put", ".", "117MB/s", "audio"]));
+    p.verify("audio", "flash");
+    success(p.cmd(&["migrate", ".", "--ingress-mb=117"]));
+    success(p.cmd(&["migrate", ".", "--ingress-mib=90"]));
+    p.fail(&["migrate", ".", "--ingress-mb=0"]);
+}
+
+#[test]
 fn batch_round_trip_and_restart() {
     let p = Pool::new();
     p.write("small file", b"hello");
@@ -226,7 +253,7 @@ fn incomplete_and_uncommitted_streams_are_discarded() {
             .unwrap();
         let mut input = child.stdin.take().unwrap();
         let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
-        assert!(replies.next().unwrap().unwrap().starts_with("KURA4 "));
+        assert!(replies.next().unwrap().unwrap().starts_with("KURA5 "));
         write!(input, "PUT 4 0 item\n{payload}").unwrap();
         assert_eq!(replies.next().unwrap().unwrap(), "READY");
         drop(input);
@@ -425,7 +452,7 @@ fn broken_file_does_not_desynchronize_the_volume_stream() {
     drop(input);
     let output = success(worker.wait_with_output().unwrap());
     let (hello, rest) = output.split_once('\n').unwrap();
-    assert!(hello.starts_with("KURA4 "));
+    assert!(hello.starts_with("KURA5 "));
     assert_eq!(rest, "ERROR\nERROR\nDATA\nabcDATA 3\nabc");
 }
 
@@ -471,7 +498,7 @@ fn patch_requires_intact_base_and_explicit_commit() {
             .unwrap();
         let mut pipe = worker.stdin.take().unwrap();
         let mut reader = BufReader::new(worker.stdout.take().unwrap()).lines();
-        assert!(reader.next().unwrap().unwrap().starts_with("KURA4 "));
+        assert!(reader.next().unwrap().unwrap().starts_with("KURA5 "));
         writeln!(pipe, "PATCH 6 3 9 1 0 {hash} version original").unwrap();
         let status = reader.next().unwrap().unwrap();
         if status == "READY" {
@@ -528,7 +555,7 @@ fn local_clone_is_scoped_and_has_an_aligned_stream_fallback() {
             .spawn()
             .unwrap();
         let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
-        assert!(replies.next().unwrap().unwrap().starts_with("KURA4 "));
+        assert!(replies.next().unwrap().unwrap().starts_with("KURA5 "));
         (child.stdin.take().unwrap(), replies, child)
     };
     p.write(".edit-good", &data);
@@ -583,4 +610,161 @@ fn local_clone_is_scoped_and_has_an_aligned_stream_fallback() {
             .to_string_lossy()
             .starts_with(".kura-stage-")
     }));
+}
+
+#[test]
+fn import_reservation_allows_only_reads_of_published_files() {
+    let p = Pool::new();
+    p.configure("-", "0");
+    p.write("baseline", "previous");
+    success(p.cmd(&["put", ".", "90", "baseline"]));
+    let open = |op: &str| {
+        Command::new(BIN)
+            .current_dir(p.dir.path())
+            .args([op, "flash", &p.ssd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut importer = open("serve");
+    let mut out = BufReader::new(importer.stdout.take().unwrap()).lines();
+    let mut pipe = importer.stdin.take().unwrap();
+    assert!(out.next().unwrap().unwrap().starts_with("KURA5 "));
+    writeln!(pipe, "PUT 12345 0 incoming").unwrap();
+    assert_eq!(out.next().unwrap().unwrap(), "READY");
+    pipe.write_all(b"first few bytes").unwrap();
+    assert!(!open("serve").wait_with_output().unwrap().status.success());
+    p.fail(&["get", ".", "incoming", "premature"]);
+    assert!(!p.path("premature").exists());
+    success(p.cmd(&["get", ".", "baseline", "restored"]));
+    assert_eq!(fs::read(p.path("restored")).unwrap(), b"previous");
+    let mut other = open("serve-shared");
+    writeln!(other.stdin.as_mut().unwrap(), "PUT 1 0 concurrent").unwrap();
+    let results = other.wait_with_output().unwrap();
+    assert!(!results.status.success());
+    assert!(!String::from_utf8(results.stdout).unwrap().contains("READY"));
+    assert!(!p.path("flash/concurrent").exists());
+    drop(pipe);
+    assert!(!importer.wait().unwrap().success());
+    assert!(!p.path("flash/incoming").exists());
+    assert!(open("serve").wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn packed_receipts_are_distinct_and_queued_get_stops_at_corruption() {
+    let p = Pool::new();
+    p.configure("1", "0");
+    let names: Vec<_> = (0..36).map(|i| format!("part-{i}")).collect();
+    let mut args = vec!["put", ".", "90"];
+    for (i, name) in names.iter().enumerate() {
+        p.write(name, vec![i as u8; i * 128]);
+        args.push(name);
+    }
+    let output = success(p.cmd(&args));
+    assert_eq!(output.matches("pack=32 ").count(), 32);
+    assert_eq!(output.matches("pack=4 ").count(), 4);
+    for name in &names {
+        assert_eq!(
+            fs::read(p.path(name)).unwrap(),
+            fs::read(p.path("flash").join(name)).unwrap()
+        );
+    }
+    p.write("flash/part-2", vec![0u8; 256]);
+    p.fail(&[
+        "get", ".", "part-0", "a", "part-1", "b", "part-2", "c", "part-3", "d",
+    ]);
+    assert_eq!(fs::read(p.path("a")).unwrap(), b"");
+    assert_eq!(fs::read(p.path("b")).unwrap(), vec![1u8; 128]);
+    assert!(!p.path("c").exists() && !p.path("d").exists());
+    p.verify("part-3", "flash");
+}
+
+#[test]
+fn packed_import_checks_budget_and_never_replaces_a_foreign_key() {
+    let p = Pool::new();
+    p.configure("1", "0");
+    for n in ["a", "b", "c"] {
+        p.write(n, vec![1; 400 * 1024]);
+    }
+    p.fail(&["put", "--blake3", ".", "90", "a", "b", "c"]);
+    p.verify("a", "flash");
+    p.verify("b", "flash");
+    assert!(!p.path("files/c").exists());
+    p.write("flash/c", "foreign");
+    p.write("d", "tail");
+    p.fail(&["put", ".", "90", "c", "d"]);
+    assert_eq!(fs::read(p.path("flash/c")).unwrap(), b"foreign");
+    assert!(!p.path("files/c").exists() && !p.path("files/d").exists());
+    assert!(fs::read_dir(p.path("pending")).unwrap().next().is_none());
+}
+
+#[test]
+fn concurrent_reads_publish_ordered_prefix_and_cancel_on_other_volume_error() {
+    let p = Pool::new();
+    p.configure("-", "0");
+    p.write("first", "published");
+    p.write("bad", "original");
+    success(p.cmd(&["put", ".", "90", "first", "bad"]));
+    p.configure("0", "-");
+    let later: Vec<_> = (0..20).map(|i| format!("later-{i}")).collect();
+    let mut args = vec!["put", "--blake3", ".", "90"];
+    for n in &later {
+        p.write(n, vec![42; 131072]);
+        args.push(n);
+    }
+    success(p.cmd(&args));
+    p.write("flash/bad", "tampered");
+    let mut pairs = vec!["get", ".", "first", "one", "bad", "two"];
+    let dest: Vec<_> = later.iter().map(|n| format!("out-{n}")).collect();
+    for (n, out) in later.iter().zip(&dest) {
+        pairs.extend([n.as_str(), out.as_str()]);
+    }
+    p.fail(&pairs);
+    assert_eq!(fs::read(p.path("one")).unwrap(), b"published");
+    assert!(!p.path("two").exists() && dest.iter().all(|n| !p.path(n).exists()));
+    p.write("flash/bad", "original");
+    fs::remove_file(p.path("one")).unwrap();
+    success(p.cmd(&pairs));
+    assert_eq!(fs::read(p.path("two")).unwrap(), b"original");
+    assert!(
+        dest.iter()
+            .all(|n| fs::read(p.path(n)).unwrap() == vec![42; 131072])
+    );
+}
+
+#[test]
+fn pack_rejects_bad_limits_paths_and_duplicates_before_ready() {
+    let p = Pool::new();
+    for manifest in [
+        "PACK 0 0 blake3\n",
+        "PACK 33 0 sha256\n",
+        "PACK 2 0 unknown\n",
+        "PACK 2 0 sha256\n0 a\n0 a\n",
+        "PACK 2 0 blake3\n1 a\n1 ../escape\n",
+        "PACK 2 0 sha256\n1048577 a\n1 b\n",
+        "PACK 5 0 sha256\n1048576 a\n1048576 b\n1048576 c\n1048576 d\n1 e\n",
+        "PACK 2 18446744073709551615 blake3\n1 a\n1 b\n",
+    ] {
+        let mut worker = Command::new(BIN)
+            .current_dir(p.dir.path())
+            .args(["serve", "flash", &p.ssd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        worker
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(manifest.as_bytes())
+            .unwrap();
+        let out = worker.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{manifest}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap().lines().count(), 1);
+        assert_eq!(fs::read_dir(p.path("flash")).unwrap().count(), 1);
+    }
+    assert!(!p.path("escape").exists());
 }

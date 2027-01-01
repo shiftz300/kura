@@ -10,7 +10,8 @@ PLATFORMS = ("linux-x64", "linux-arm64", "windows-x64", "macos-arm64", "macos-x6
 
 
 DESKTOP_PROGRAMS = ("kura",)
-DESKTOP_DOCS = ("udp-client.md", "object-protocol.md", "pool.md", "lan-routing.md", "validation.md")
+DESKTOP_DOCS = ("udp-client.md", "object-protocol.md", "pool.md", "lan-routing.md",
+                "validation.md", "results/mac-mixed-pool.csv")
 FIRMWARE_DOCS = ("cyd-firmware.md", "node-api.md", "object-protocol.md",
                  "images/cyd-traffic.png", "images/cyd-details.png",
                  "images/cyd-network.png", "images/cyd-keyboard.png")
@@ -72,9 +73,19 @@ def package(platform, output):
         shell = "PowerShell" if suffix else "Bash or zsh"
         logout = "Remove-Item Env:KURA_OBJECT_KEY" if suffix else "unset KURA_OBJECT_KEY"
         prefix = ".\\" if suffix else "./"
+        storage = "" if suffix else (
+            "Storage pools (KURA5)\n"
+            "  Upgrade the coordinator before the volume workers. See pool.md for setup.\n"
+            "  ./kura status POOL\n"
+            "  ./kura put --blake3 POOL 100MB/s FILE...\n"
+            "  ./kura get POOL NAME NEW_FILE\n"
+            "  The input rate guides file placement. Terminal output reports actual MB/s.\n"
+            "  See validation.md and results/mac-mixed-pool.csv for LAN measurements.\n\n"
+        )
         entries["README.txt"] = (
             f"Kura ({platform})\n\n"
             f"Run {prefix}kura{suffix} --help for commands. See pool.md for Unix storage pools and Linux FUSE.\n\n"
+            f"{storage}"
             "Connect the CYD over USB. Replace PORT with its serial port (such as COM3 or\n"
             "/dev/cu.usbserial-1340). Close any serial monitor using that port. In your Python 3\n"
             "environment install the USB helper dependency once:\n"

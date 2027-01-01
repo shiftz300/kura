@@ -189,9 +189,9 @@ for i in range(3):
         elapsed = time.monotonic() - start
         loc = [(pool / "files" / n).read_text().split()[0] for n in names]
         assert loc[-1] == s
-        rate = (count * size + 4096) / (1 << 20) / elapsed
+        rate = (count * size + 4096) / 1e6 / elapsed
         rates[label].append(rate)
-        print(label, i, "MiB/s", round(rate,2), "file placement",
+        print(label, i, "MB/s", round(rate,2), "file placement",
               "".join("S" if vol == s else "H" for vol in loc))
         # Read back to tmpfs so checking does not rewrite the SSD dataset.
         with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="kura-check-") as out:
@@ -201,7 +201,7 @@ for i in range(3):
             for n in names:
                 assert (dest / n).read_bytes() == (payload[:4096] if n == names[-1] else payload)
 for key, samples in rates.items():
-    print(key, "median MiB/s", round(statistics.median(samples),2))
+    print(key, "median MB/s", round(statistics.median(samples),2))
 print("all exports match, small tails on SSD")
 """
 
@@ -246,8 +246,8 @@ try:
     for _ in range(3):
         t=time.monotonic()
         assert path.read_bytes()==data
-        rates.append(round(16/(time.monotonic()-t),2))
-    print("native remote read MiB/s",rates)
+        rates.append(round(len(data)/1e6/(time.monotonic()-t),2))
+    print("native remote read MB/s",rates)
     with path.open("rb", buffering=0) as f:
         for start in [0,4096,8192,13245,7*1024*1024,16384,len(data)-100,33]:
             f.seek(start)

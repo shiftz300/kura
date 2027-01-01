@@ -41,7 +41,10 @@ impl FileDevice {
         file.set_len(extent)?;
         Self::from_file(file, true)
     }
-    fn from_file(file: File, writable: bool) -> io::Result<Self> {
+    /// Use an existing regular file without reopening its path. The caller
+    /// supplies a readable handle with write access when requested, and
+    /// must not use append mode for positioned writes.
+    pub fn from_file(file: File, writable: bool) -> io::Result<Self> {
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(io::Error::other("expected a regular file"));

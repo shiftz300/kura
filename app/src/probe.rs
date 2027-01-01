@@ -3,7 +3,7 @@ use kura_backend::{Access, Backend, Request, Storage, file::FileDevice};
 use std::{
     env,
     ffi::OsString,
-    io,
+    io::{self, IsTerminal},
     path::Path,
     time::{Duration, Instant},
 };
@@ -42,6 +42,15 @@ fn bench(dir: &Path, cap: usize) -> io::Result<()> {
     );
     let mut buf = vec![0; BATCH];
     let mut expected = vec![0; BATCH];
+    // Keep the existing keys and scale for scripts that parse the probe.
+    let rate = |elapsed: Duration| {
+        let per_second = EXTENT as f64 / elapsed.as_secs_f64();
+        if io::stdout().is_terminal() {
+            format!("={:.2} MB/s", per_second / 1_000_000.)
+        } else {
+            format!("_MiB_s={:.2}", per_second / 1_048_576.)
+        }
+    };
     for writing in [true, false] {
         let mut calls = Vec::new();
         let mut elapsed = Duration::ZERO;
@@ -68,9 +77,9 @@ fn bench(dir: &Path, cap: usize) -> io::Result<()> {
             ("read", backend.read_tuning())
         };
         println!(
-            "{op} bytes={EXTENT} selected={:?} io_MiB_s={:.2} batch_p99_us={}",
+            "{op} bytes={EXTENT} selected={:?} io{} batch_p99_us={}",
             tune.recommended(),
-            EXTENT as f64 / 1048576. / elapsed.as_secs_f64(),
+            rate(elapsed),
             calls[(calls.len() * 99).div_ceil(100) - 1].as_micros()
         );
         if writing {
@@ -80,9 +89,9 @@ fn bench(dir: &Path, cap: usize) -> io::Result<()> {
                 .map_err(|e| io::Error::other(format!("sync: {e:?}")))?;
             let sync = start.elapsed();
             println!(
-                "sync_us={} write_including_sync_MiB_s={:.2}",
+                "sync_us={} write_including_sync{}",
                 sync.as_micros(),
-                EXTENT as f64 / 1048576. / (elapsed + sync).as_secs_f64()
+                rate(elapsed + sync)
             );
         }
     }

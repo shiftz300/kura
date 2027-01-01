@@ -30,12 +30,12 @@ fn help() {
     );
     #[cfg(unix)]
     println!(
-        "  kura init NEW_VOLUME\n  kura identity NEW_DIR\n  kura listen VOLUME IP:PORT IDENTITY CLIENT_CERT\n  kura status|list POOL\n  kura put [--blake3] POOL INGRESS_MiB_s FILE...\n  kura get POOL NAME NEW_DEST [NAME NEW_DEST ...]\n  kura recover POOL NAME\n  kura migrate POOL [options]"
+        "  kura init NEW_VOLUME\n  kura identity NEW_DIR\n  kura listen VOLUME IP:PORT IDENTITY CLIENT_CERT\n  kura status|list POOL\n  kura put [--blake3] POOL RATE FILE...  (e.g. 90MB/s)\n  kura get POOL NAME NEW_DEST [NAME NEW_DEST ...]\n  kura recover POOL NAME\n  kura migrate POOL [options]"
     );
     #[cfg(target_os = "linux")]
     println!("  kura mount POOL DIRECTORY [options] [--promote-mib=N]");
     #[cfg(unix)]
-    println!("  --cold-secs=N --min-mib=N --interval-secs=N --ingress-mib=N");
+    println!("  --cold-secs=N --min-mib=N --interval-secs=N --ingress-mb=N (MB/s)");
 }
 
 fn main() -> io::Result<()> {
