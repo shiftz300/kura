@@ -9,7 +9,7 @@ target/release/kura --help
 
 ## 局域网文件系统预览
 
-按[使用指南](docs/pool.md)创建独立卷和目录索引。Linux 上执行 `kura mount POOL DIRECTORY`，在同一挂载进程内进行选址、性能学习和后台迁移。已有大文件支持增量改写。冷文件可迁到 HDD，追加 `--promote-mib=256` 可让反复改写较慢、大小不超过 256 MiB 的文件回到 SSD。用 `kura put POOL 90 FILE...` 批量导入，或用 `kura get POOL A ./a B ./b` 复用卷连接提取多个文件。每个文件长期只保留一份，试用时请保留原件。
+按[使用指南](docs/pool.md)创建独立卷和目录索引。Linux 上执行 `kura mount POOL DIRECTORY`，在同一挂载进程内进行选址、性能学习和后台迁移。已有大文件支持增量改写。冷文件可迁到 HDD，追加 `--promote-mib=256` 可让反复改写较慢、大小不超过 256 MiB 的文件回到 SSD。用 `kura put POOL 90 FILE...` 批量导入。KURA4 节点可选用 `kura put --blake3 POOL 90 FILE...`。用 `kura get POOL A ./a B ./b` 复用卷连接提取多个文件。每个文件长期只保留一份，试用时请保留原件。
 
 [路由策略](docs/lan-routing.md) 根据路径吞吐、排队、同步延迟与写入预算选址。运行 `cargo run --locked --release -p kura --example placement` 回放模拟负载。
 

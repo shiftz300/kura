@@ -43,13 +43,19 @@ fn free(dir: &File) -> io::Result<u64> {
     Ok(fs.f_bavail.saturating_mul(fs.f_frsize))
 }
 
-pub fn serve(root: &str, id: &str, shared: bool) -> io::Result<()> {
+pub fn serve(root: &str, id: &str, shared: bool, catalog: Option<&str>) -> io::Result<()> {
     // This single-threaded subprocess stays anchored to the original directory.
+    let staging = catalog.map(File::open).transpose()?;
     std::env::set_current_dir(root)?;
-    handle(id, shared, channel(Pipes(io::stdin(), io::stdout())))
+    handle(
+        id,
+        shared,
+        channel(Pipes(io::stdin(), io::stdout())),
+        staging,
+    )
 }
 
-pub fn handle(id: &str, shared: bool, mut input: Channel) -> io::Result<()> {
+pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>) -> io::Result<()> {
     let dir = File::open(".")?;
     let marker = File::options()
         .read(true)
@@ -166,7 +172,20 @@ pub fn handle(id: &str, shared: bool, mut input: Channel) -> io::Result<()> {
         } else if let Some(args) = request
             .strip_prefix("PUT ")
             .or_else(|| request.strip_prefix("BPUT "))
+            .or_else(|| request.strip_prefix("BCLONE "))
         {
+            let (stage, args) = if request.starts_with("BCLONE ") {
+                let dir = staging
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("local staging only"))?;
+                let (name, rest) = args
+                    .split_once(' ')
+                    .ok_or_else(|| io::Error::other("missing stage"))?;
+                name_ok(name.strip_prefix(".edit-").unwrap_or(""))?;
+                (Some((dir, name)), rest)
+            } else {
+                (None, args)
+            };
             let mut fields = args.splitn(3, ' ');
             let size = number(fields.next().unwrap_or(""))?;
             let reserve = number(fields.next().unwrap_or(""))?;
@@ -189,7 +208,7 @@ pub fn handle(id: &str, shared: bool, mut input: Channel) -> io::Result<()> {
             } else {
                 Kind::Sha256
             };
-            receive(&dir, &mut input, name, size, kind)?;
+            receive(&dir, &mut input, name, size, kind, stage, &mut cache)?;
         } else {
             return Err(io::Error::other("unknown command"));
         }
@@ -197,10 +216,37 @@ pub fn handle(id: &str, shared: bool, mut input: Channel) -> io::Result<()> {
     Ok(())
 }
 
-fn receive(dir: &File, input: &mut Channel, name: &str, size: u64, kind: Kind) -> io::Result<()> {
+// Only a locally launched worker receives a directory handle. Never accept
+// a caller-selected path from the network. An unavailable clone is a normal
+// streaming PUT, including on cross-device mounts and non-CoW filesystems.
+#[cfg(target_os = "linux")]
+fn clone_stage(dir: &File, name: &str, out: &File, size: u64) -> io::Result<()> {
+    use rustix::fs::{OFlags, openat};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let src = File::from(openat(dir, name, flags, rustix::fs::Mode::empty())?);
+    let meta = src.metadata()?;
+    check(meta.is_file() && meta.len() == size, "invalid stage")?;
+    rustix::fs::ioctl_ficlone(out, &src)?;
+    Ok(())
+}
+
+fn receive(
+    dir: &File,
+    input: &mut Channel,
+    name: &str,
+    size: u64,
+    kind: Kind,
+    _stage: Option<(&File, &str)>,
+    cache: &mut Cache,
+) -> io::Result<()> {
     let tmp = tempfile::Builder::new()
         .prefix(".kura-stage-")
         .tempfile_in(".")?;
+    #[cfg(target_os = "linux")]
+    let cloned =
+        _stage.is_some_and(|(dir, name)| clone_stage(dir, name, tmp.as_file(), size).is_ok());
+    #[cfg(not(target_os = "linux"))]
+    let cloned = false;
     tmp.as_file().set_len(size)?;
     let epoch = Instant::now();
     let device = FileDevice::open(tmp.path(), true)?;
@@ -214,16 +260,30 @@ fn receive(dir: &File, input: &mut Channel, name: &str, size: u64, kind: Kind) -
         || epoch.elapsed().as_nanos() as u64,
     )
     .map_err(io::Error::other)?;
-    send(input.get_mut(), "READY")?;
-    let hash = kind.stream(&mut *input, size, |off, data| {
-        backend.write_all_at(off, data).map_err(io::Error::other)
-    })?;
+    let (hash, index) = if cloned {
+        send(input.get_mut(), "CLONED")?;
+        Index::scan(tmp.as_file(), size, kind)?
+    } else {
+        send(input.get_mut(), "READY")?;
+        let hash = kind.stream(&mut *input, size, |off, data| {
+            backend.write_all_at(off, data).map_err(io::Error::other)
+        })?;
+        (hash, None)
+    };
     send(input.get_mut(), &hash)?;
     // The coordinator has durably recorded the expected digest before COMMIT.
-    expect(input, "COMMIT")?;
+    let decision = line(input)?;
+    if cloned && decision == "ABORT" {
+        return send(input.get_mut(), "ABORTED");
+    }
+    check(decision == "COMMIT", "expected COMMIT")?;
     backend.sync().map_err(io::Error::other)?;
-    tmp.persist_noclobber(name).map_err(|e| e.error)?;
+    let published = tmp.persist_noclobber(name).map_err(|e| e.error)?;
     dir.sync_all()?;
+    if let Some(index) = index {
+        let stamp = Stamp::from(&published.metadata()?);
+        cache.current = Some((Verified::new(name, &hash, stamp), index));
+    }
     send(input.get_mut(), &format!("DONE {}", free(dir)?))
 }
 

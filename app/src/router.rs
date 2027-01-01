@@ -109,11 +109,63 @@ pub struct Choice {
 }
 
 impl Policy {
-    /// Scan distinct node IDs once. Pass the writer's available ingress rate
-    /// (bytes/s), not the sum of node link speeds. Zero means no path.
-    pub fn choose(
+    /// Batch input rates are already capped per path. A positive queue
+    /// marks a reserved stream. Compare one new transfer on an idle path
+    /// with the time to drain *all* remaining large bytes on a busy path.
+    /// This allows useful parallelism without adding a long final HDD sync.
+    pub fn choose_batch(
         &self,
         nodes: &[Node],
+        now_ms: u64,
+        write: Write,
+        remaining_bulk: u64,
+    ) -> Option<Choice> {
+        if write.bytes <= self.small_bytes {
+            return self
+                .choose(
+                    nodes.iter().filter(|n| n.medium == Medium::Ssd),
+                    now_ms,
+                    u64::MAX,
+                    write,
+                )
+                .or_else(|| self.choose(nodes, now_ms, u64::MAX, write));
+        }
+        let Some(free) = self.choose(
+            nodes.iter().filter(|n| n.queue_us == 0),
+            now_ms,
+            u64::MAX,
+            write,
+        ) else {
+            return self.choose(nodes, now_ms, u64::MAX, write);
+        };
+        let queued = self.choose(
+            nodes.iter().filter(|n| n.queue_us != 0),
+            now_ms,
+            u64::MAX,
+            Write {
+                bytes: remaining_bulk.max(write.bytes),
+                ..write
+            },
+        );
+        match queued {
+            Some(drain) if drain.eta_us + u128::from(self.ssd_slack_us) < free.eta_us => {
+                // Return the ETA of this file, not that of the whole batch.
+                self.choose(
+                    nodes.iter().filter(|n| n.id == drain.id),
+                    now_ms,
+                    u64::MAX,
+                    write,
+                )
+            }
+            _ => Some(free),
+        }
+    }
+
+    /// Scan distinct node IDs once. Pass the writer's available ingress rate
+    /// (bytes/s), not the sum of node link speeds. Zero means no path.
+    pub fn choose<'a>(
+        &self,
+        nodes: impl IntoIterator<Item = &'a Node>,
         now_ms: u64,
         ingress_bytes_per_second: u64,
         write: Write,

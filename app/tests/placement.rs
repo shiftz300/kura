@@ -160,3 +160,30 @@ fn ties_are_stable_even_at_extreme_sizes() {
     assert!(selected.eta_us > u128::from(u64::MAX));
     assert_eq!(Some(selected), choose(&[a, b], huge));
 }
+
+#[test]
+fn batch_uses_backlog_to_keep_slow_sync_off_the_critical_path() {
+    let mut nodes = pool();
+    assert_eq!(Policy::default().choose_batch(&nodes, 100, SMALL, 0), None);
+    nodes[0].queue_us = 65_000;
+    nodes[0].profile.bytes_per_second = 250 * MIB;
+    nodes[1].profile.bytes_per_second = 40 * MIB;
+    let policy = Policy::default();
+    let next = Write {
+        bytes: 16 * MIB,
+        sync: true,
+        hint: Hint::Auto,
+    };
+    let pick = |nodes: &[Node], job, left| policy.choose_batch(nodes, 99, job, left).unwrap().id;
+    // Flash can drain a short tail before the first HDD commit, but a
+    // larger backlog allows both paths to contribute.
+    assert_eq!(pick(&nodes, next, 5 * next.bytes), 1);
+    assert_eq!(pick(&nodes, next, 12 * next.bytes), 2);
+    assert_eq!(pick(&nodes, SMALL, 12 * next.bytes), 1);
+    nodes[0].write_budget_bytes = next.bytes;
+    assert_eq!(pick(&nodes, next, 2 * next.bytes), 2);
+    nodes[0].write_budget_bytes = 0;
+    assert_eq!(pick(&nodes, SMALL, 0), 2);
+    nodes[1].writable = false;
+    assert_eq!(policy.choose_batch(&nodes, 99, SMALL, 0), None);
+}

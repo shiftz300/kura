@@ -146,7 +146,7 @@ fn accept(
         requested == id && matches!(op, "serve" | "serve-shared"),
         "invalid volume or operation",
     )?;
-    worker::handle(id, op == "serve-shared", stream)
+    worker::handle(id, op == "serve-shared", stream, None)
 }
 
 pub fn listen(root: &str, bind: &str, identity: &str, allowed: &str) -> io::Result<()> {

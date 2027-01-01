@@ -496,7 +496,7 @@ impl State {
             .links
             .iter()
             .filter(|s| s.indexed && s.node.medium == Medium::Ssd)
-            .map(|s| s.node)
+            .map(|s| s.node_for(s.write_kind(next.size)))
             .collect();
         let request = Placement {
             bytes: next.size,
@@ -521,7 +521,9 @@ impl State {
         if !h.dirty {
             return Ok(());
         }
-        let file = h.stage.as_ref().unwrap().reopen()?;
+        let stage = h.stage.as_ref().unwrap();
+        let file = stage.reopen()?;
+        let stage_name = stage.path().file_name().and_then(OsStr::to_str);
         let size = file.metadata()?.len();
         let old = h.base.clone();
         let path = self.root.join(name);
@@ -548,7 +550,10 @@ impl State {
                 }
                 hash
             } else {
-                let (hash, ..) = dst.upload(&key, size, file, dst.write_kind(size), |_| Ok(()))?;
+                let (hash, ..) =
+                    dst.upload(&key, size, file, dst.write_kind(size), stage_name, |_| {
+                        Ok(())
+                    })?;
                 dst.checked(&key, &hash, false)?;
                 hash
             };
@@ -556,7 +561,10 @@ impl State {
         } else {
             check(!path.try_exists()?, "new file conflict")?;
             let dst = migration::pick(&mut self.links, size, self.opts.ingress)?;
-            let (hash, ..) = dst.upload(&key, size, file, dst.write_kind(size), |_| Ok(()))?;
+            let (hash, ..) =
+                dst.upload(&key, size, file, dst.write_kind(size), stage_name, |_| {
+                    Ok(())
+                })?;
             (dst.node.id, hash)
         };
         let next = Record {

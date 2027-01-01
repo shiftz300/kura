@@ -30,7 +30,7 @@ fn help() {
     );
     #[cfg(unix)]
     println!(
-        "  kura init NEW_VOLUME\n  kura identity NEW_DIR\n  kura listen VOLUME IP:PORT IDENTITY CLIENT_CERT\n  kura status|list POOL\n  kura put POOL INGRESS_MiB_s FILE...\n  kura get POOL NAME NEW_DEST [NAME NEW_DEST ...]\n  kura recover POOL NAME\n  kura migrate POOL [options]"
+        "  kura init NEW_VOLUME\n  kura identity NEW_DIR\n  kura listen VOLUME IP:PORT IDENTITY CLIENT_CERT\n  kura status|list POOL\n  kura put [--blake3] POOL INGRESS_MiB_s FILE...\n  kura get POOL NAME NEW_DEST [NAME NEW_DEST ...]\n  kura recover POOL NAME\n  kura migrate POOL [options]"
     );
     #[cfg(target_os = "linux")]
     println!("  kura mount POOL DIRECTORY [options] [--promote-mib=N]");
@@ -67,7 +67,11 @@ fn main() -> io::Result<()> {
                 }
                 [op, root] if op == "init" => worker::init(root),
                 [op, root, id] if op == "serve" || op == "serve-shared" => {
-                    worker::serve(root, id, op == "serve-shared")
+                    worker::serve(root, id, op == "serve-shared", None)
+                }
+                #[cfg(target_os = "linux")]
+                [op, root, id, flag, dir] if op == "serve-shared" && flag == "--stage-dir" => {
+                    worker::serve(root, id, true, Some(dir))
                 }
                 [op, p, rest @ ..] if op == "migrate" => {
                     migration::once(p, migration::Options::parse(rest)?)
@@ -78,8 +82,15 @@ fn main() -> io::Result<()> {
                 }
                 [op, p] if op == "list" => pool::list(p),
                 [op, p] if op == "status" => pool::status(p),
-                [op, p, rate, files @ ..] if op == "put" && !files.is_empty() => {
-                    pool::put(p, rate, files)
+                [op, flag, p, rate, files @ ..]
+                    if op == "put" && flag == "--blake3" && !files.is_empty() =>
+                {
+                    pool::put(p, rate, files, checksum::Kind::Blake3)
+                }
+                [op, p, rate, files @ ..]
+                    if op == "put" && p != "--blake3" && !files.is_empty() =>
+                {
+                    pool::put(p, rate, files, checksum::Kind::Sha256)
                 }
                 [op, p, pairs @ ..] if op == "get" => pool::get(p, pairs),
                 [op, p, name] if op == "recover" => pool::recover(p, name),

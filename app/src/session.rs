@@ -13,7 +13,7 @@ use std::{
 pub struct Target {
     pub id: u64,
     pub medium: Medium,
-    pub stats: PathBuf,
+    catalog: PathBuf,
     speed: u64,
     floor: u64,
     budget: u64,
@@ -114,7 +114,7 @@ pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
         targets.push(Target {
             id,
             medium,
-            stats: Path::new(pool).join("stats").join(id.to_string()),
+            catalog: Path::new(pool).to_owned(),
             speed,
             floor: mib(floor)?,
             budget: if budget == "-" {
@@ -173,8 +173,11 @@ pub struct Session {
     target: Target,
     shared: bool,
     pub capacity: u64,
-    save_at: Option<Instant>,
-    dirty: bool,
+    // node.profile is the original SHA-256 path. Keep BLAKE3 independent
+    // without duplicating capacity, queue or admission state.
+    b3_profile: Profile,
+    save_at: [Option<Instant>; 2],
+    dirty: [bool; 2],
     pub migration: bool,
     pub indexed: bool,
     #[cfg(target_os = "linux")]
@@ -197,9 +200,17 @@ fn now() -> u64 {
 }
 
 impl Target {
+    fn stats_path(&self, kind: Kind) -> PathBuf {
+        let stats = self.catalog.join("stats").join(self.id.to_string());
+        match kind {
+            Kind::Sha256 => stats,
+            Kind::Blake3 => stats.with_extension("b3"),
+        }
+    }
+
     // The configured medium and seed rate form part of the calibration.
-    fn learned(&self) -> Option<Profile> {
-        let record = fs::read_to_string(&self.stats).ok()?;
+    fn learned(&self, kind: Kind) -> Option<Profile> {
+        let record = fs::read_to_string(self.stats_path(kind)).ok()?;
         let mut fields = record.split_whitespace();
         let mut next = || fields.next()?.parse::<u64>().ok();
         let stamp = next()?;
@@ -263,13 +274,20 @@ impl Target {
                 (ssh, root)
             }
         };
-        let mut child = cmd
-            .arg(op)
-            .arg(root)
-            .arg(self.id.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+        cmd.arg(op).arg(root).arg(self.id.to_string());
+        #[cfg(target_os = "linux")]
+        if op == "serve-shared" && matches!(self.endpoint, Endpoint::Local { .. }) {
+            cmd.arg("--stage-dir").arg(&self.catalog);
+        }
+        // On systems without pipe2(O_CLOEXEC), simultaneous Command::spawn
+        // calls can leak a sibling's pipe ends through exec. That sibling
+        // would never see EOF when reaped first. Only serialize creation
+        // of the pipes and process, leaving all handshakes concurrent.
+        static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let mut child = {
+            let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?
+        };
         let io = channel(Pipes(
             child.stdout.take().unwrap(),
             child.stdin.take().unwrap(),
@@ -278,6 +296,15 @@ impl Target {
     }
     fn start(&self, op: &str) -> io::Result<Session> {
         let (channel, reap) = self.open(op)?;
+        let seed = Profile {
+            bytes_per_second: self.speed,
+            setup_us: 1_000,
+            sync_us: Some(if self.medium == Medium::Ssd {
+                1_000
+            } else {
+                10_000
+            }),
+        };
         let mut state = Session {
             channel,
             _reap: reap,
@@ -285,8 +312,9 @@ impl Target {
             target: self.clone(),
             shared: op == "serve-shared",
             capacity: 0,
-            save_at: None,
-            dirty: false,
+            b3_profile: seed,
+            save_at: [None; 2],
+            dirty: [false; 2],
             migration: false,
             indexed: false,
             #[cfg(target_os = "linux")]
@@ -300,15 +328,7 @@ impl Target {
                 queue_us: 0,
                 available_bytes: 0,
                 write_budget_bytes: self.budget,
-                profile: Profile {
-                    bytes_per_second: self.speed,
-                    setup_us: 1_000,
-                    sync_us: Some(if self.medium == Medium::Ssd {
-                        1_000
-                    } else {
-                        10_000
-                    }),
-                },
+                profile: seed,
             },
         };
         let hello = line(&mut state.channel)?;
@@ -330,12 +350,29 @@ impl Target {
         let (free, total) = free.split_once(' ').unwrap_or((free, free));
         state.capacity = number(total)?.saturating_sub(self.floor);
         state.set_free(number(free)?);
-        state.node.profile = self.learned().unwrap_or(state.node.profile);
+        state.node.profile = self.learned(Kind::Sha256).unwrap_or(seed);
+        if state.indexed {
+            state.b3_profile = self.learned(Kind::Blake3).unwrap_or(seed);
+        }
         Ok(state)
     }
 }
 
 impl Session {
+    pub fn node_for(&self, kind: Kind) -> Node {
+        match kind {
+            Kind::Sha256 => self.node,
+            Kind::Blake3 => Node {
+                profile: self.b3_profile,
+                ..self.node
+            },
+        }
+    }
+
+    pub fn local(&self) -> bool {
+        matches!(self.target.endpoint, Endpoint::Local { .. })
+    }
+
     // Retry only idempotent reads before any bytes are returned to the caller.
     // Reconnect to the same authenticated volume and retain the write budget.
     fn read_request<T>(
@@ -360,6 +397,7 @@ impl Session {
                 let mut replacement = self.target.shared()?;
                 replacement.node.write_budget_bytes = self.node.write_budget_bytes;
                 replacement.node.profile = self.node.profile;
+                replacement.b3_profile = self.b3_profile;
                 replacement.migration = self.migration;
                 replacement.dirty = std::mem::take(&mut self.dirty);
                 replacement.save_at = self.save_at;
@@ -433,19 +471,20 @@ impl Session {
         check(actual == hash, "readback checksum mismatch")
     }
 
-    fn checkpoint(&mut self) {
-        self.save_at = Some(Instant::now());
-        if let Err(e) = self.save_profile() {
+    fn checkpoint(&mut self, kind: Kind) {
+        self.save_at[kind as usize] = Some(Instant::now());
+        if let Err(e) = self.save_profile(kind) {
             eprintln!("profile save failed: {e}");
         } else {
-            self.dirty = false;
+            self.dirty[kind as usize] = false;
         }
     }
-    fn save_profile(&self) -> io::Result<()> {
-        let dir = self.target.stats.parent().unwrap();
+    fn save_profile(&self, kind: Kind) -> io::Result<()> {
+        let path = self.target.stats_path(kind);
+        let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        let p = self.node.profile;
+        let p = self.node_for(kind).profile;
         writeln!(
             file,
             "{} {} {} {} {} {} {}",
@@ -457,7 +496,7 @@ impl Session {
             p.sync_us.unwrap_or(0),
             self.target.endpoint.transport()
         )?;
-        file.persist(&self.target.stats).map_err(|e| e.error)?;
+        file.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -469,6 +508,7 @@ impl Session {
         bytes: u64,
         input: impl Read,
         kind: Kind,
+        stage: Option<&str>,
         before_commit: impl FnOnce(&str) -> io::Result<()>,
     ) -> io::Result<(String, u64, u64, u64)> {
         name_ok(name)?;
@@ -484,21 +524,36 @@ impl Session {
             kind == Kind::Sha256 || self.indexed,
             "target needs KURA4 to receive a BLAKE3 file",
         )?;
-        let op = if kind == Kind::Sha256 { "PUT" } else { "BPUT" };
-        send(
-            self.channel.get_mut(),
-            &format!("{op} {bytes} {} {name}", self.floor),
-        )?;
-        match line(&mut self.channel)?.as_str() {
-            "READY" => {}
+        let stage = stage.filter(|_| self.local() && self.shared && kind == Kind::Blake3);
+        let request = if let Some(tmp) = stage {
+            format!("BCLONE {tmp} {bytes} {} {name}", self.floor)
+        } else {
+            let op = if kind == Kind::Sha256 { "PUT" } else { "BPUT" };
+            format!("{op} {bytes} {} {name}", self.floor)
+        };
+        send(self.channel.get_mut(), &request)?;
+        let cloned = match line(&mut self.channel)?.as_str() {
+            "CLONED" if stage.is_some() => true,
+            "READY" => false,
             "EXISTS" => return Err(io::ErrorKind::AlreadyExists.into()),
             _ => return Err(io::Error::other("volume rejected PUT")),
-        }
+        };
         let setup = elapsed_us(start);
         let payload = Instant::now();
-        let hash = kind.stream(input, bytes, |_, b| self.channel.get_mut().write_all(b))?;
+        let hash = kind.stream(input, bytes, |_, b| {
+            if !cloned {
+                self.channel.get_mut().write_all(b)?;
+            }
+            Ok(())
+        })?;
         self.channel.get_mut().flush()?;
-        expect(&mut self.channel, &hash)?;
+        if line(&mut self.channel)? != hash {
+            if cloned {
+                send(self.channel.get_mut(), "ABORT")?;
+                expect(&mut self.channel, "ABORTED")?;
+            }
+            return Err(io::Error::other("upload checksum mismatch"));
+        }
         let transfer = elapsed_us(payload);
         before_commit(&hash)?;
         let sync_start = Instant::now();
@@ -518,14 +573,18 @@ impl Session {
         // Migration timings include the source read. They do not describe
         // foreground writes, and must not overwrite the interactive profile.
         if !self.migration {
-            node.profile.observe_setup(setup);
-            node.profile.observe_sync(sync);
+            let profile = match kind {
+                Kind::Sha256 => &mut node.profile,
+                Kind::Blake3 => &mut self.b3_profile,
+            };
+            profile.observe_setup(setup);
+            profile.observe_sync(sync);
             if bytes >= 4 * MIB {
-                node.profile.observe_transfer(bytes, transfer);
+                profile.observe_transfer(bytes, transfer);
             }
-            self.dirty = true;
-            if self.save_at.is_none_or(|t| t.elapsed().as_secs() >= 30) {
-                self.checkpoint();
+            self.dirty[kind as usize] = true;
+            if self.save_at[kind as usize].is_none_or(|t| t.elapsed().as_secs() >= 30) {
+                self.checkpoint(kind);
             }
         }
         Ok((hash, setup, transfer, sync))
@@ -537,13 +596,14 @@ fn elapsed_us(t: Instant) -> u64 {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.dirty {
-            self.checkpoint();
+        for kind in [Kind::Sha256, Kind::Blake3] {
+            if self.dirty[kind as usize] {
+                self.checkpoint(kind);
+            }
         }
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Session {
     pub fn write_kind(&self, size: u64) -> Kind {
         if self.indexed && size >= MIB {
@@ -553,6 +613,7 @@ impl Session {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn patch(
         &mut self,
         base: &crate::pool::Record,

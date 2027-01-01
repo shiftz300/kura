@@ -97,7 +97,12 @@ fn pick_for(
         if s.refreshed.elapsed() >= Duration::from_secs(10) && s.refresh().is_err() {
             s.node.writable = false;
         }
-        candidates.push(s.node);
+        let digest = if medium.is_none() {
+            s.write_kind(size)
+        } else {
+            kind
+        };
+        candidates.push(s.node_for(digest));
     }
     let choice = Policy::default()
         .choose(
@@ -256,7 +261,7 @@ pub fn cycle(
         ..old.clone()
     };
     src.begin_read(&old.key, old.size, false)?;
-    dst.upload(&new.key, old.size, &mut src.channel, kind, |hash| {
+    dst.upload(&new.key, old.size, &mut src.channel, kind, None, |hash| {
         check(hash == old.hash, "migration checksum mismatch")?;
         // The destination has not published anything yet. Persist both names
         // before allowing the worker to commit, including across a lost ACK.

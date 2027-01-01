@@ -110,6 +110,37 @@ fn batch_round_trip_and_restart() {
 }
 
 #[test]
+fn blake3_batch_is_verified_across_recovery_and_migration() {
+    let p = Pool::new();
+    p.configure("-", "0");
+    let data = vec![0x55; (2 << 20) + 29];
+    let digest = blake3::hash(&data);
+    p.write("media", &data);
+    p.write("tail", b"small");
+    let out = success(p.cmd(&["put", "--blake3", ".", "90", "media", "tail"]));
+    assert!(out.contains(&format!("blake3={digest} name=media")));
+    assert!(p.path("flash/tail").is_file());
+    assert!(
+        fs::read_to_string(p.path("files/media"))
+            .unwrap()
+            .contains(&format!("b3:{digest}"))
+    );
+    fs::rename(p.path("files/media"), p.path("pending/media")).unwrap();
+    success(p.cmd(&["recover", ".", "media"]));
+    p.configure("-", "-");
+    success(p.cmd(&["migrate", ".", "--min-mib=1", "--cold-secs=0"]));
+    assert!(!p.path("flash/media").exists());
+    assert!(success(p.cmd(&["list", "."])).contains(&format!(
+        "{}\t{}\tb3:{digest}\tmedia",
+        p.hdd,
+        data.len()
+    )));
+    success(p.cmd(&["get", ".", "media", "out", "tail", "out-tail"]));
+    assert_eq!(fs::read(p.path("out")).unwrap(), data);
+    assert_eq!(fs::read(p.path("out-tail")).unwrap(), b"small");
+}
+
+#[test]
 fn budget_is_reserved_across_the_batch() {
     let p = Pool::new();
     p.configure("1", "0");
@@ -262,6 +293,13 @@ fn learned_throughput_is_used_after_exit_and_stale_data_is_ignored() {
     let fields: Vec<_> = saved.split_whitespace().collect();
     let initial = 200 * 1024 * 1024;
     assert_ne!(fields[3], initial.to_string());
+    p.write("sample-b3", vec![1; 4 << 20]);
+    success(p.cmd(&["put", "--blake3", ".", "90", "sample-b3"]));
+    let b3 = fs::read_to_string(p.path(&format!("{stats}.b3"))).unwrap();
+    let learned = b3.split_whitespace().nth(3).unwrap();
+    assert_ne!(learned, initial.to_string());
+    assert_eq!(fs::read_to_string(p.path(&stats)).unwrap(), saved);
+    assert!(success(p.cmd(&["status", "."])).contains(&format!("b3_Bps={learned}\n")));
     assert!(
         success(p.cmd(&["status", "."]))
             .lines()
@@ -468,4 +506,82 @@ fn patch_requires_intact_base_and_explicit_commit() {
     assert_eq!(request(&hash, 5, 7, true), "READY");
     assert_eq!(fs::read(p.path("flash/original")).unwrap(), src);
     assert_eq!(fs::read(p.path("flash/version")).unwrap(), b"abc\0\0xx\0\0");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_clone_is_scoped_and_has_an_aligned_stream_fallback() {
+    let p = Pool::new();
+    let data = vec![123; (1 << 20) + 19];
+    let digest = format!("b3:{}", blake3::hash(&data));
+    let start = |authorize: bool| {
+        let mut child = Command::new(BIN);
+        child
+            .current_dir(p.dir.path())
+            .args(["serve-shared", "flash", &p.ssd]);
+        if authorize {
+            child.args(["--stage-dir", "."]);
+        }
+        let mut child = child
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(replies.next().unwrap().unwrap().starts_with("KURA4 "));
+        (child.stdin.take().unwrap(), replies, child)
+    };
+    p.write(".edit-good", &data);
+    let size = data.len();
+    for (allowed, src) in [
+        (false, ".edit-good"),
+        (true, ".edit-../escape"),
+        (true, "bad"),
+    ] {
+        let (mut input, mut replies, mut child) = start(allowed);
+        writeln!(input, "BCLONE {src} {size} 0 denied").unwrap();
+        drop(input);
+        assert!(replies.next().is_none());
+        assert!(!child.wait().unwrap().success());
+        assert!(!p.path("flash/denied").exists());
+    }
+    let (mut input, mut replies, mut child) = start(true);
+    let mut reply = || replies.next().unwrap().unwrap();
+    // No stage found and a symlink both fall back to a verified stream.
+    std::os::unix::fs::symlink(".edit-good", p.path(".edit-link")).unwrap();
+    for (src, name) in [
+        (".edit-missing", "missing"),
+        (".edit-link", "link"),
+        (".edit-good", "version"),
+    ] {
+        writeln!(input, "BCLONE {src} {size} 0 {name}").unwrap();
+        match reply().as_str() {
+            "CLONED" => {
+                assert_eq!(src, ".edit-good");
+                assert_eq!(reply(), digest);
+                writeln!(input, "ABORT").unwrap();
+                assert_eq!(reply(), "ABORTED");
+                assert!(!p.path("flash/version").exists());
+            }
+            "READY" => {
+                input.write_all(&data).unwrap();
+                assert_eq!(reply(), digest);
+                writeln!(input, "COMMIT").unwrap();
+                assert!(reply().starts_with("DONE "));
+                assert_eq!(fs::read(p.path(&format!("flash/{name}"))).unwrap(), data);
+            }
+            s => panic!("unexpected clone response {s}"),
+        }
+        writeln!(input, "STAT").unwrap();
+        reply().parse::<u64>().unwrap();
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert!(fs::read_dir(p.path("flash")).unwrap().all(|e| {
+        !e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".kura-stage-")
+    }));
 }

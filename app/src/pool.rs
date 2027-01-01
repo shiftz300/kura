@@ -18,7 +18,7 @@ pub fn status(pool: &str) -> io::Result<()> {
     for (id, result) in dial(&targets(pool)?, true) {
         match result {
             Ok(s) => println!(
-                "{} {:?} writable={} available={} budget={} Bps={} setup_us={} sync_us={}",
+                "{} {:?} writable={} available={} budget={} Bps={} setup_us={} sync_us={} b3_Bps={}",
                 id,
                 s.node.medium,
                 s.node.writable,
@@ -26,7 +26,12 @@ pub fn status(pool: &str) -> io::Result<()> {
                 s.node.write_budget_bytes,
                 s.node.profile.bytes_per_second,
                 s.node.profile.setup_us,
-                s.node.profile.sync_us.unwrap_or_default()
+                s.node.profile.sync_us.unwrap_or_default(),
+                if s.indexed {
+                    s.node_for(Kind::Blake3).profile.bytes_per_second
+                } else {
+                    0
+                }
             ),
             Err(e) => {
                 ok = false;
@@ -96,13 +101,13 @@ impl<'a> Job<'a> {
         })
     }
 
-    fn import(self, pool: &Path, session: &mut Session) -> io::Result<()> {
+    fn import(self, pool: &Path, session: &mut Session, kind: Kind) -> io::Result<()> {
         let Self { name, file, bytes } = self;
         let id = session.node.id;
         let initial = file.metadata()?;
         let start = Instant::now();
         let upload = |session: &mut Session, key: &str| {
-            session.upload(key, bytes, &file, Kind::Sha256, |hash| {
+            session.upload(key, bytes, &file, kind, None, |hash| {
                 let current = file.metadata()?;
                 check(
                     current.len() == bytes && current.modified()? == initial.modified()?,
@@ -146,8 +151,12 @@ impl<'a> Job<'a> {
             res => res?,
         };
         publish(pool, name)?;
+        let (algorithm, hex) = match hash.strip_prefix("b3:") {
+            Some(hex) => ("blake3", hex),
+            None => ("sha256", hash.as_str()),
+        };
         println!(
-            "stored id={id} bytes={bytes} setup_us={setup} transfer_us={transfer} sync_us={sync} total_us={} sha256={hash} name={name}",
+            "stored id={id} bytes={bytes} setup_us={setup} transfer_us={transfer} sync_us={sync} total_us={} {algorithm}={hex} name={name}",
             elapsed_us(start)
         );
         Ok(())
@@ -163,12 +172,14 @@ fn basename(path: &str) -> io::Result<&str> {
     Ok(name)
 }
 
-pub fn put(pool: &str, rate: &str, files: &[String]) -> io::Result<()> {
+pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<()> {
     let ingress = mib(rate)?;
     check(ingress > 0, "invalid ingress")?;
     let _lock = lock(pool)?;
     let root = Path::new(pool);
     let mut seen = HashSet::new();
+    let policy = Policy::default();
+    let mut bulk_left = 0u64;
     for path in files {
         let name = basename(path)?;
         check(
@@ -177,14 +188,25 @@ pub fn put(pool: &str, rate: &str, files: &[String]) -> io::Result<()> {
                 && !root.join("pending").join(name).try_exists()?,
             "duplicate, committed or pending name",
         )?;
-        check(fs::metadata(path)?.is_file(), "source must be regular")?;
+        let meta = fs::metadata(path)?;
+        check(meta.is_file(), "source must be regular")?;
+        if meta.len() > policy.small_bytes {
+            bulk_left = bulk_left.saturating_add(meta.len());
+        }
     }
-    let sessions = available(&targets(pool)?, false);
-    let mut nodes: Vec<_> = sessions.iter().map(|s| s.node).collect();
+    let mut sessions = available(&targets(pool)?, false);
+    if kind == Kind::Blake3 {
+        sessions.retain(|s| s.indexed);
+        check(!sessions.is_empty(), "--blake3 needs a KURA4 volume")?;
+    }
+    // A mixed pool shares the LAN only among remote paths. For a pool
+    // of local disks the argument still estimates the shared source rate.
+    let networked = sessions.iter().any(|s| !s.local());
+    let shares_ingress = |s: &Session| !networked || !s.local();
+    let mut nodes: Vec<_> = sessions.iter().map(|s| s.node_for(kind)).collect();
     let mut idle: Vec<_> = sessions.into_iter().map(Some).collect();
     let mut finish = vec![0u64; idle.len()];
     let epoch = Instant::now();
-    let policy = Policy::default();
     let mut files = files.iter().map(|p| Job::open(p));
     let mut next = files.next().transpose()?;
     // An idle volume can accept another file while a slower disk is still
@@ -193,19 +215,27 @@ pub fn put(pool: &str, rate: &str, files: &[String]) -> io::Result<()> {
     std::thread::scope(|scope| -> io::Result<()> {
         let (tx, rx) = std::sync::mpsc::sync_channel(LIMIT);
         let mut running = 0;
+        let mut sharing = 0u64;
         while next.is_some() || running != 0 {
             while running < LIMIT
                 && let Some(job) = next.as_ref()
             {
                 let now = elapsed_us(epoch);
+                // Local paths consume no LAN share. Their learned rates
+                // already include source reads, hashing and pipe overhead.
+                let rate = (ingress / (sharing + 1)).max(1);
                 for (i, slot) in idle.iter_mut().enumerate() {
                     if let Some(s) = slot {
                         if s.refreshed.elapsed().as_secs() >= 10 {
                             s.refresh()?;
                         }
-                        nodes[i] = s.node;
+                        nodes[i] = s.node_for(kind);
+                        if shares_ingress(s) {
+                            let path = &mut nodes[i].profile.bytes_per_second;
+                            *path = rate.min(*path);
+                        }
                     } else {
-                        nodes[i].queue_us = finish[i].saturating_sub(now);
+                        nodes[i].queue_us = finish[i].saturating_sub(now).max(1);
                     }
                 }
                 let request = Request {
@@ -213,8 +243,8 @@ pub fn put(pool: &str, rate: &str, files: &[String]) -> io::Result<()> {
                     hint: Hint::Auto,
                     sync: true,
                 };
-                let rate = (ingress / (running as u64 + 1)).max(1);
-                let Some(choice) = policy.choose(&nodes, 0, rate, request) else {
+                let choice = policy.choose_batch(&nodes, 0, request, bulk_left);
+                let Some(choice) = choice else {
                     check(running != 0, "no eligible volume")?;
                     break;
                 };
@@ -225,6 +255,14 @@ pub fn put(pool: &str, rate: &str, files: &[String]) -> io::Result<()> {
                     break;
                 };
                 let job = next.take().unwrap();
+                if job.bytes > policy.small_bytes {
+                    bulk_left = bulk_left.saturating_sub(job.bytes);
+                }
+                if shares_ingress(&session) {
+                    sharing += 1;
+                    nodes[i].profile.bytes_per_second =
+                        ingress.min(session.node_for(kind).profile.bytes_per_second);
+                }
                 nodes[i].available_bytes -= job.bytes;
                 if nodes[i].write_budget_bytes != u64::MAX {
                     nodes[i].write_budget_bytes -= job.bytes;
@@ -234,7 +272,7 @@ pub fn put(pool: &str, rate: &str, files: &[String]) -> io::Result<()> {
                 let done = tx.clone();
                 scope.spawn(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        job.import(root, &mut session)
+                        job.import(root, &mut session, kind)
                     }))
                     .unwrap_or_else(|_| Err(io::Error::other("import panicked")));
                     let _ = done.send((i, session, result));
@@ -243,6 +281,7 @@ pub fn put(pool: &str, rate: &str, files: &[String]) -> io::Result<()> {
             }
             let (i, session, result) = rx.recv().map_err(io::Error::other)?;
             result?;
+            sharing -= u64::from(shares_ingress(&session));
             idle[i] = Some(session);
             running -= 1;
         }

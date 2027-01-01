@@ -122,18 +122,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("fast", "fast_parent", "slow", "slow_parent"):
         parser.add_argument(name)
-    parser.add_argument("--only", choices=("compare", "mount"))
+    parser.add_argument("--only", choices=("compare", "mount", "batch"))
     a = parser.parse_args()
     with node(a.slow, a.slow_parent) as (worker, remote_dir, vol):
         ip = remote(a.slow, remote_dir, "import os;print(os.environ['SSH_CONNECTION'].split()[2])")
         assert ipaddress.ip_address(ip).is_private, "use a private LAN address"
-        if a.only != "mount":
+        if a.only in (None, "compare"):
             compare(a.slow, remote_dir, vol)
         if a.only != "compare":
             prior = set(query(worker, "FILES").split())
             with node(a.fast, a.fast_parent) as (_, d, fast_id):
                 key = remote(a.fast, d, CREATE, timeout=15)
                 with listening(a.slow, remote_dir, vol, key) as (addr, peer):
+                    if a.only == "batch":
+                        print(remote(a.fast, d, BATCH, fast_id, vol, addr, peer, timeout=240))
+                        return
                     print(remote(a.fast, d, MOUNT, fast_id, vol, addr, peer))
             assert set(query(worker, "FILES").split()) == prior, "retained old HDD version"
             print("one final version, no HDD leftovers")
@@ -144,6 +147,62 @@ import subprocess as sp, sys
 d=Path(sys.argv[1])
 sp.check_output([d/'kura','identity',d/'client'])
 print((d/'client/cert.der').read_bytes().hex())
+"""
+
+BATCH = r"""
+from pathlib import Path
+import os, shutil, statistics, subprocess as sp, sys, tempfile, time
+base = Path(sys.argv[1])
+s, h, addr, peer = sys.argv[2:]
+kura = base / "kura"
+(base / "peer.der").write_bytes(bytes.fromhex(peer))
+ssd = f"{s} ssd 250 512 512 - - {base}/vol\n"
+hdd = f"{h} hdd 40 512 512 tls://{addr} {base}/client {base}/peer.der\n"
+size = 16 * (1 << 20) + 17
+payload = os.urandom(size)
+src = base / "original"
+src.write_bytes(payload)
+cases = {
+    "ssd-sha": (6, ssd, []),
+    "ssd-b3": (6, ssd, ["--blake3"]),
+    "mixed-b3": (6, ssd + hdd, ["--blake3"]),
+    "long-b3": (12, ssd + hdd, ["--blake3"]),
+}
+assert shutil.disk_usage(base).free > (3 << 30)
+assert shutil.disk_usage("/dev/shm").free > (512 << 20)
+rates = {key: [] for key in cases}
+for i in range(3):
+    order = list(cases)
+    if i % 2: order.reverse()
+    for label in order:
+        count, config, flags = cases[label]
+        pool = base / f"{label}-{i}"
+        pool.mkdir()
+        (pool / "nodes").write_text(config)
+        names = [f"{label}-{i}-{j}" for j in range(count)]
+        for n in names:
+            os.link(src, pool / n)
+        names.append(f"{label}-{i}-tail")
+        (pool / names[-1]).write_bytes(payload[:4096])
+        start = time.monotonic()
+        sp.check_output([kura, "put", *flags, pool, "90", *names], cwd=pool, timeout=90)
+        elapsed = time.monotonic() - start
+        loc = [(pool / "files" / n).read_text().split()[0] for n in names]
+        assert loc[-1] == s
+        rate = (count * size + 4096) / (1 << 20) / elapsed
+        rates[label].append(rate)
+        print(label, i, "MiB/s", round(rate,2), "file placement",
+              "".join("S" if vol == s else "H" for vol in loc))
+        # Read back to tmpfs so checking does not rewrite the SSD dataset.
+        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="kura-check-") as out:
+            dest = Path(out)
+            pairs = [v for name in names for v in (name, dest / name)]
+            sp.check_output([kura, "get", pool, *pairs], timeout=90)
+            for n in names:
+                assert (dest / n).read_bytes() == (payload[:4096] if n == names[-1] else payload)
+for key, samples in rates.items():
+    print(key, "median MiB/s", round(statistics.median(samples),2))
+print("all exports match, small tails on SSD")
 """
 
 MOUNT = r"""

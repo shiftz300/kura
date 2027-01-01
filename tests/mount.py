@@ -94,15 +94,19 @@ def exercise():
     print("remount + verified export OK")
 
 
-def sample_usage(proc):
+def members(proc):
     # Account for all local kura workers in this mount, not unrelated processes.
+    pids = {proc.pid}
+    for task in Path(f"/proc/{proc.pid}/task").iterdir():
+        pids.update(map(int, (task / "children").read_text().split()))
+    return pids
+
+
+def sample_usage(proc):
     def read_group():
-        pids = {proc.pid}
-        for task in Path(f"/proc/{proc.pid}/task").iterdir():
-            pids.update(map(int, (task / "children").read_text().split()))
         ticks = 0
         rss = {}
-        for pid in pids:
+        for pid in members(proc):
             fields = Path(f"/proc/{pid}/stat").read_text().split()
             ticks += int(fields[13]) + int(fields[14])
             rss[pid] = int(fields[23]) * os.sysconf("SC_PAGE_SIZE") // 1024
@@ -115,6 +119,38 @@ def sample_usage(proc):
     assert set(end) == set(start)
     cpu = 100 * (after - before) / os.sysconf("SC_CLK_TCK") / (time.monotonic() - t)
     print("idle 5s RSS KiB", end, "total", sum(end.values()), "one-core CPU %", round(cpu, 3))
+
+
+def full_write_cost():
+    import statistics
+
+    def write_bytes(proc):
+        total = 0
+        for pid in members(proc):
+            lines = Path(f"/proc/{pid}/io").read_text().splitlines()
+            total += int(dict(s.split(": ") for s in lines)["write_bytes"])
+        return total
+
+    data = os.urandom(32 * 1024 * 1024 + 17)
+    rates, writes = [], []
+    with mounted(0) as proc:
+        for i in range(3):
+            path = mount / f"full-{i}"
+            before = write_bytes(proc)
+            t = time.monotonic()
+            with path.open("wb", buffering=0) as f:
+                assert f.write(data) == len(data)
+                os.fsync(f.fileno())
+            rates.append(round(32 / (time.monotonic() - t), 2))
+            writes.append(round((write_bytes(proc) - before) / (1 << 20), 2))
+            assert path.read_bytes() == data
+    for i in range(3):
+        dest = base / f"export-{i}"
+        run("get", catalog, f"full-{i}", dest)
+        assert dest.read_bytes() == data
+        dest.unlink()
+    print("full FUSE write MiB/s", rates, "median", statistics.median(rates),
+          "mount + workers /proc write_bytes MiB", writes)
 
 
 def random_write_cost():
@@ -408,6 +444,7 @@ def isolation():
 
 try:
     exercise()
+    full_write_cost()
     random_write_cost()
     edit_overlay()
     stress()
