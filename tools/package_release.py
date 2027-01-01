@@ -11,7 +11,7 @@ PLATFORMS = ("linux-x64", "linux-arm64", "windows-x64", "macos-arm64", "macos-x6
 
 DESKTOP_PROGRAMS = ("kura",)
 DESKTOP_DOCS = ("udp-client.md", "object-protocol.md", "pool.md", "lan-routing.md",
-                "validation.md", "results/mac-mixed-pool.csv")
+                "validation.md", "results/mac-mixed-pool.csv", "results/mac-mixed-followup.csv")
 FIRMWARE_DOCS = ("cyd-firmware.md", "node-api.md", "object-protocol.md",
                  "images/cyd-traffic.png", "images/cyd-details.png",
                  "images/cyd-network.png", "images/cyd-keyboard.png")
@@ -80,7 +80,7 @@ def package(platform, output):
             "  ./kura put --blake3 POOL 100MB/s FILE...\n"
             "  ./kura get POOL NAME NEW_FILE\n"
             "  The input rate guides file placement. Terminal output reports actual MB/s.\n"
-            "  See validation.md and results/mac-mixed-pool.csv for LAN measurements.\n\n"
+            "  See validation.md and the CSV files in results/ for LAN measurements.\n\n"
         )
         entries["README.txt"] = (
             f"Kura ({platform})\n\n"

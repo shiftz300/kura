@@ -6,6 +6,7 @@ startup, connections, checksums, sync and publication. The extra client SHA-256
 comparison and per-file cache eviction requests are outside the timed interval.
 """
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import lru_cache
@@ -65,6 +66,28 @@ def manifest(case):
     if case == "bulk":
         return [(f"clip-{i:02}.mov", n*MIB+rng.randrange(4096))
                 for i, n in enumerate([128, 96, 192, 144, 112, 128, 80, 144])]
+    if case == "photos":
+        # Keep a camera original beside its rendered copy and small sidecars.
+        rows = []
+        for i in range(20):
+            rows.extend([
+                (f"shot-{i:02}.raw", rng.randrange(11*MIB, 29*MIB)),
+                (f"shot-{i:02}.jpg", rng.randrange(2*MIB, 6*MIB)),
+                (f"shot-{i:02}.xmp", rng.randrange(1024, 25*1024)),
+                (f"thumb-{i:02}.jpg", rng.randrange(48*1024, 224*1024)),
+            ])
+        return rows
+    if case == "gallery":
+        # An exported gallery has many more small companions per MB than
+        # a camera backup. Interleave them in the order an exporter writes.
+        rows = []
+        for i in range(96):
+            rows.extend([
+                (f"image-{i:03}.jpg", rng.randrange(900_000, 4_500_000)),
+                (f"preview-{i:03}.webp", rng.randrange(30_000, 130_000)),
+                (f"image-{i:03}.json", rng.randrange(900, 9000)),
+            ])
+        return rows
     if case in ("project","duplex"):
         rows = []
         for i in range(8):
@@ -277,6 +300,13 @@ def exercise(ctx, work, files, prefix, label, case, i, args, record):
                 sync_ms=round(sum(int(r['sync_us']) for r in rows) / 1000, 2),
                 payload_ms=round(sum(int(r['transfer_us']) for r in rows) / 1000, 2))
             if args.detail:
+                # A PACK prints one row per file with the same pack size.
+                # Count each shared commit only once.
+                widths = Counter(int(r.get("pack", 1)) for r in rows)
+                assert all(width > 0 and count % width == 0 for width, count in widths.items())
+                stats["by_volume"][medium]["commits"] = sum(
+                    count // width for width, count in widths.items())
+                stats["by_volume"][medium]["packed_files"] = len(rows) - widths[1]
                 categories = {}
                 for r in rows:
                     n = int(r["bytes"])
@@ -361,7 +391,7 @@ def main():
         p.add_argument(flag, type=rate, default=seed,
                        help="use e.g. 90MB/s with KURA5 or a legacy integer for older builds")
     p.add_argument("--rounds", type=int, default=1)
-    p.add_argument("--cases", nargs="+", choices=("bulk", "project", "small", "video", "source", "duplex", "sustained"),
+    p.add_argument("--cases", nargs="+", choices=("bulk", "project", "photos", "gallery", "small", "video", "source", "duplex", "sustained"),
                    default=["bulk","project","small","video"])
     p.add_argument("--sha256", action="store_true")
     p.add_argument("--cold-only", action="store_true")

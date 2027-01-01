@@ -382,9 +382,11 @@ fn receive_pack(dir: &File, input: &mut Channel, args: &str) -> io::Result<()> {
     }
     input.get_mut().write_all(hashes.as_bytes())?;
     input.get_mut().flush()?;
-    expect(input, "COMMIT")?;
-    // A failure after COMMIT leaves one pending receipt for each key.
+    // Only the hidden staging files are flushed here. Overlap the remote
+    // flush with the coordinator's durable receipt preparation. No physical
+    // key becomes visible until both sync and COMMIT succeed.
     sync_group(&staged)?;
+    expect(input, "COMMIT")?;
     for (name, tmp) in staged {
         tmp.persist_noclobber(name).map_err(|e| e.error)?;
     }
@@ -440,13 +442,19 @@ fn receive(
         (hash, None)
     };
     send(input.get_mut(), &hash)?;
-    // The coordinator has durably recorded the expected digest before COMMIT.
+    // The coordinator writes pending/ while this volume syncs staging.
+    // A clone may be aborted after verification, so leave that path lazy.
+    if !cloned {
+        tmp.as_file().sync_all()?;
+    }
     let decision = line(input)?;
     if cloned && decision == "ABORT" {
         return send(input.get_mut(), "ABORTED");
     }
     check(decision == "COMMIT", "expected COMMIT")?;
-    tmp.as_file().sync_all()?;
+    if cloned {
+        tmp.as_file().sync_all()?;
+    }
     let published = tmp.persist_noclobber(name).map_err(|e| e.error)?;
     dir.sync_all()?;
     if let Some(index) = index {

@@ -11,7 +11,7 @@ target/release/kura --help
 
 按[使用指南](docs/pool.md)创建独立卷和目录索引。Linux 上执行 `kura mount POOL DIRECTORY`，在同一挂载进程内进行选址、性能学习和后台迁移。已有大文件支持增量改写。冷文件可迁到 HDD，追加 `--promote-mib=256` 可让反复改写较慢、大小不超过 256 MiB 的文件回到 SSD。用 `kura put POOL 90MB/s FILE...` 批量导入。KURA4 及以上节点可选用 `kura put --blake3 POOL 90MB/s FILE...`。用 `kura get POOL A ./a B ./b` 复用卷连接提取多个文件。每个文件长期只保留一份，试用时请保留原件。
 
-KURA5 支持小文件合并确认、跨卷并行取回和导入期间读取已提交文件。终端中的 `put` 和 `get` 会报告实际 MB/s。参见 [Mac 连接双机混合池的实测数据](docs/validation.md#kura5-混合池的-mac-实测)。升级时先更新协调端，再更新存储节点。
+KURA5 支持小文件合并确认、跨卷并行取回和导入期间读取已提交文件。终端中的 `put` 和 `get` 会报告实际 MB/s。混合池导入还会分别显示 SSD 和 HDD 接收的文件数与数据量。可查看 [Mac 双机实测和复测记录](docs/validation.md)。升级时先更新协调端，再更新存储节点。
 
 [路由策略](docs/lan-routing.md) 根据路径吞吐、排队、同步延迟与写入预算选址。运行 `cargo run --locked --release -p kura --example placement` 回放模拟负载。
 

@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import pty
+import resource
 import select
 import subprocess as sp
 import sys
@@ -24,21 +25,27 @@ with subprocess.Popen(cmd, stdin=subprocess.PIPE) as worker:
                     raise TimeoutError("batch stalled behind delayed commit")
                 time.sleep(.01)
         worker.stdin.write(command)
-        worker.stdin.flush()
-        if op in (b"PUT", b"HPUT", b"BPUT", b"BHPUT"):
+        if op == b"PACK":
+            rows = [src.readline() for _ in range(int(command.split()[1]))]
+            worker.stdin.write(b"".join(rows))
+            left = sum(int(line.split()[0]) for line in rows)
+        elif op in (b"PUT", b"HPUT", b"BPUT", b"BHPUT"):
             left = int(command.split()[1])
-            while left:
-                data = src.read(min(left, 65536))
-                assert data
-                worker.stdin.write(data)
-                left -= len(data)
-            worker.stdin.flush()
+        else:
+            left = 0
+        worker.stdin.flush()
+        while left:
+            data = src.read(min(left, 65536))
+            assert data
+            worker.stdin.write(data)
+            left -= len(data)
+        worker.stdin.flush()
     worker.stdin.close()
     assert worker.wait(timeout=10) == 0
 """
 
 
-def exercise(kura, slow_flash=False):
+def exercise(kura, slow_flash=False, queued=None):
     with tempfile.TemporaryDirectory(prefix="kura-pipeline-") as scratch:
         root = Path(scratch)
         proxy = root / "ssh"
@@ -54,6 +61,25 @@ def exercise(kura, slow_flash=False):
         # SSH configuration only accepts safe absolute tokens. Avoid assumptions
         # about the characters in the path of the executable under test.
         (root / "kura").symlink_to(kura)
+        if queued is not None:
+            # Flash can fit the entire batch and looks much faster. Its
+            # first COMMIT cannot complete until the last file lands on HDD.
+            (root / "nodes").write_text(f"{s} ssd 200MB/s 0 - test {root}/kura {root}/ssd\n"
+                                        f"{h} hdd 12MB/s 0 - - - {root}/hdd\n")
+            (root / "big").write_bytes(os.urandom(8 << 20))
+            (root / "second").write_bytes(os.urandom(2 << 20))
+            names = [f"sidecar-{i}" for i in range(queued)]
+            for name in names:
+                (root / name).write_bytes(os.urandom(4096))
+            output = run("put", "--blake3", ".", "200MB/s", "big", *names, "second")
+            assert len(output.splitlines()) == queued + 2
+            for name in ["big", *names, "second"]:
+                volume, other = ("hdd", "ssd") if name == "second" else ("ssd", "hdd")
+                assert (root / volume / name).read_bytes() == (root / name).read_bytes()
+                assert not (root / other / name).exists()
+            assert not list((root / "pending").iterdir())
+            print(f"overdue SSD, {queued} waiting small files, HDD completes the tail exactly once")
+            return
         if slow_flash:
             # The first SSD commit cannot finish until the later large file
             # reaches HDD. The intervening small file must still stay on SSD.
@@ -125,6 +151,37 @@ finally:
         print("six volumes, 133 verified outputs, at most four open workers")
 
 
+def limited_files(kura, count, limit):
+    """Limit only child processes, including the workers they start."""
+    def constrain():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
+
+    with tempfile.TemporaryDirectory(prefix="kura-limit-") as scratch:
+        root = Path(scratch)
+
+        def run(*args):
+            return sp.check_output([kura, *args], cwd=root, text=True, timeout=30,
+                                   preexec_fn=constrain).strip()
+
+        nodes = []
+        for i in range(count):
+            vol = root / f"volume-{i}"
+            vid = run("init", vol)
+            nodes.append(f"{vid} ssd 100MB/s 0 1 - - {vol}\n")
+        (root / "nodes").write_text("".join(nodes))
+        names = [f"x-{i}" for i in range(32)]
+        for i, n in enumerate(names):
+            # Four volumes must take eight items each under the write caps.
+            (root / n).write_bytes(bytes([i]) * (120_000 if count == 4 else 4096))
+        output = run("put", "--blake3", ".", "100MB/s", *names)
+        assert len({row.split()[1] for row in output.splitlines()}) == count
+        run("get", ".", *(v for n in names for v in (n, "out-" + n)))
+        for n in names:
+            assert (root / n).read_bytes() == (root / ("out-" + n)).read_bytes()
+        assert not list((root / "pending").iterdir())
+        print(f"verified 32 files with a per-process limit of {limit} across {count} storage volumes")
+
+
 def rates(kura):
     with tempfile.TemporaryDirectory(prefix="kura-rates-") as scratch:
         root = Path(scratch)
@@ -151,6 +208,16 @@ def rates(kura):
         assert "1.00 MB in" in terminal("put", ".", "90MB/s", "file")
         assert "1.00 MB in" in terminal("get", ".", "file", "copy")
         assert (root / "copy").read_bytes() == (root / "file").read_bytes()
+        disk = sp.check_output([kura, "init", "disk"], cwd=root, text=True).strip()
+        (root / "nodes").write_text(
+            f"{vid} ssd 100MB/s 0 1 - - {root}/vol\n"
+            f"{disk} hdd 50MB/s 0 - - - {root}/disk\n")
+        (root / "one").write_bytes(os.urandom(250_000))
+        (root / "two").write_bytes(os.urandom(750_000))
+        (root / "large").write_bytes(os.urandom(2_000_000))
+        mixed = terminal("put", "--blake3", ".", "95MB/s", "one", "two", "large")
+        assert "SSD 1.00 MB (2 files)   HDD 2.00 MB (1 file)" in mixed, mixed
+        assert "Stored 3 files   3.00 MB in" in mixed
         terminal("probe", ".")
         raw = sp.check_output([kura, "probe", "."], cwd=root, text=True)
         assert "write_including_sync_MiB_s=" in raw
@@ -161,5 +228,9 @@ if __name__ == "__main__":
     kura = Path(sys.argv[1]).resolve()
     exercise(kura)
     exercise(kura, slow_flash=True)
+    exercise(kura, queued=0)
+    exercise(kura, queued=96)
+    limited_files(kura, 1, 64)
+    limited_files(kura, 4, 32)
     read_windows(kura)
     rates(kura)

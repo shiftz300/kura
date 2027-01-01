@@ -4,7 +4,7 @@ use crate::{
     wire::*,
     worker::sync_group,
 };
-use kura::router::{Hint, Policy, Write as Request};
+use kura::router::{Hint, Medium, Node, Policy, Write as Request};
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     fs::{self, File},
@@ -117,11 +117,15 @@ fn elapsed_us(t: Instant) -> u64 {
     t.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
 }
 
+fn file_unit(count: usize) -> &'static str {
+    if count == 1 { "file" } else { "files" }
+}
+
 fn summary(op: &str, count: usize, bytes: u128, start: Instant) {
     if io::stdout().is_terminal() {
         let seconds = start.elapsed().as_secs_f64().max(1e-6);
         let mb = bytes as f64 / 1e6;
-        let unit = if count == 1 { "file" } else { "files" };
+        let unit = file_unit(count);
         println!(
             "{op} {count} {unit}   {mb:.2} MB in {seconds:.3} s   {:.2} MB/s",
             mb / seconds
@@ -208,33 +212,40 @@ impl<'a> Job<'a> {
             res => res?,
         };
         publish(pool, &[name])?;
-        self.report(id, &hash, [setup, transfer, sync, elapsed_us(start)], 1);
-        Ok(())
-    }
-
-    fn report(&self, id: u64, hash: &str, times: [u64; 4], count: u64) {
-        let (algorithm, hex) = match hash.strip_prefix("b3:") {
-            Some(hex) => ("blake3", hex),
-            None => ("sha256", hash),
-        };
-        let [setup, transfer, sync, total] = times;
-        let tag = if count > 1 {
-            format!("pack={count} ")
-        } else {
-            String::new()
-        };
-        println!(
-            "stored id={id} bytes={} {tag}setup_us={} transfer_us={} sync_us={} total_us={total} {algorithm}={hex} name={}",
-            self.bytes,
-            setup / count,
-            transfer / count,
-            sync / count,
-            self.name
+        report(
+            name,
+            bytes,
+            id,
+            &hash,
+            [setup, transfer, sync, elapsed_us(start)],
+            1,
         );
+        Ok(())
     }
 }
 
-/// Pack only consecutive small files assigned to the same volume.
+fn report(name: &str, bytes: u64, id: u64, hash: &str, times: [u64; 4], count: u64) {
+    let (algorithm, hex) = match hash.strip_prefix("b3:") {
+        Some(hex) => ("blake3", hex),
+        None => ("sha256", hash),
+    };
+    let [setup, transfer, sync, total] = times;
+    let tag = if count > 1 {
+        format!("pack={count} ")
+    } else {
+        String::new()
+    };
+    println!(
+        "stored id={id} bytes={} {tag}setup_us={} transfer_us={} sync_us={} total_us={total} {algorithm}={hex} name={}",
+        bytes,
+        setup / count,
+        transfer / count,
+        sync / count,
+        name
+    );
+}
+
+/// Pack the selected small files assigned to the same volume.
 /// No payload has been sent on EXISTS, so individual collision handling
 /// remains safe. Never retry after starting a pack's data phase.
 fn import_group(
@@ -282,18 +293,20 @@ fn import_group(
     {
         let mut out = io::BufWriter::with_capacity(BLOCK, session.channel.get_mut());
         for job in &jobs {
-            hashes.push(kind.stream(&job.file, job.bytes, |_, data| out.write_all(data))?);
+            let digest = kind.stream(&job.file, job.bytes, |_, data| out.write_all(data))?;
+            hashes.push((job.name, job.bytes, digest));
         }
         out.flush()?;
     }
-    for hash in &hashes {
+    for (_, _, hash) in &hashes {
         expect(&mut session.channel, hash)?;
     }
     let transfer = elapsed_us(payload);
     let pending = pool.join("pending");
     let pending_dir = File::open(&pending)?;
     let mut receipts = Vec::with_capacity(jobs.len());
-    for (job, hash) in jobs.iter().zip(&hashes) {
+    // Replace one input handle at a time with its pending receipt.
+    for (job, (_, _, hash)) in jobs.into_iter().zip(&hashes) {
         receipts.push((job.name, job.receipt(&pending, id, hash, job.name)?));
     }
     sync_group(&receipts)?;
@@ -301,8 +314,8 @@ fn import_group(
         if let Err(e) = receipt.persist_noclobber(pending.join(name)) {
             // Nothing can be published before COMMIT. Undo only receipts
             // created by this call under the catalog writer lock.
-            for prepared in &jobs[..i] {
-                fs::remove_file(pending.join(prepared.name))?;
+            for (name, _, _) in &hashes[..i] {
+                fs::remove_file(pending.join(name))?;
             }
             pending_dir.sync_all()?;
             return Err(e.error);
@@ -322,10 +335,11 @@ fn import_group(
     }
     // Per-file telemetry cannot be inferred from a shared exchange.
     // Display amortized costs and keep the single-write profile independent.
-    let names: Vec<_> = jobs.iter().map(|j| j.name).collect();
+    let names: Vec<_> = hashes.iter().map(|(name, _, _)| *name).collect();
     publish(pool, &names)?;
-    for (job, hash) in jobs.iter().zip(hashes) {
-        job.report(id, &hash, [setup, transfer, sync, elapsed_us(start)], count);
+    let times = [setup, transfer, sync, elapsed_us(start)];
+    for (name, bytes, hash) in hashes {
+        report(name, bytes, id, &hash, times, count);
     }
     Ok(())
 }
@@ -339,34 +353,233 @@ fn basename(path: &str) -> io::Result<&str> {
     Ok(name)
 }
 
+fn file_limit() -> usize {
+    use rustix::process::{Resource, getrlimit};
+    getrlimit(Resource::Nofile)
+        .current
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(usize::MAX)
+}
+
+// Allow for stdin/out, the catalog lock, runtime files, two pipe ends per
+// session and a few directories / temporary handles per concurrent writer.
+// The caps are local to this command. Never change the process limits.
+fn pack_limit(volumes: usize, writers: usize) -> usize {
+    let slots = volumes.min(writers).max(1);
+    let reserve = 16 + 2 * volumes + 4 * slots;
+    let available = file_limit().saturating_sub(reserve);
+    // A soft limit is not a count of free handles. Leave half of the
+    // remaining space for inherited descriptors and transient allocations.
+    (available / (2 * slots)).clamp(1, PACK_FILES)
+}
+
+#[derive(Default)]
+struct ImportQueue<'a> {
+    files: VecDeque<(&'a str, u64)>,
+    bulk_left: u64,
+    small_deadline: Option<u64>,
+    policy: Policy,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Dispatch {
+    Start {
+        volume: usize,
+        input: usize,
+        eta_us: u128,
+    },
+    // A deadline only wakes the scheduler. It never cancels an active write.
+    Wait(Option<u64>),
+}
+
+impl<'a> ImportQueue<'a> {
+    fn preflight(root: &Path, files: &'a [String]) -> io::Result<Self> {
+        let mut seen = HashSet::new();
+        let mut pending = Self {
+            files: VecDeque::with_capacity(files.len()),
+            ..Self::default()
+        };
+        for path in files {
+            let name = basename(path)?;
+            check(
+                seen.insert(name)
+                    && !root.join("files").join(name).try_exists()?
+                    && !root.join("pending").join(name).try_exists()?,
+                "duplicate, committed or pending name",
+            )?;
+            let meta = fs::metadata(path)?;
+            check(meta.is_file(), "source must be regular")?;
+            pending.push(path, meta.len());
+        }
+
+        Ok(pending)
+    }
+
+    fn push(&mut self, path: &'a str, bytes: u64) {
+        self.files.push_back((path, bytes));
+        if bytes > self.policy.small_bytes {
+            self.bulk_left = self.bulk_left.saturating_add(bytes);
+        }
+    }
+
+    fn plan(&mut self, nodes: &[Node], finish: &[u64], now: u64) -> Dispatch {
+        let Some(&(_, head)) = self.files.front() else {
+            return Dispatch::Wait(None);
+        };
+        let request = |bytes| Request {
+            bytes,
+            hint: Hint::Auto,
+            sync: true,
+        };
+        let slot = |id| nodes.iter().position(|n| n.id == id).unwrap();
+        let route = |bytes| {
+            self.policy
+                .choose_batch(nodes, 0, request(bytes), self.bulk_left)
+        };
+        let Some(mut choice) = route(head) else {
+            return Dispatch::Wait(None);
+        };
+        let mut volume = slot(choice.id);
+        let mut input = 0;
+        if nodes[volume].queue_us != 0 && head <= self.policy.small_bytes {
+            // Wait once per blocked head, keeping small files on flash.
+            // A run of thumbnails may span several upload packs.
+            if self.bulk_left == 0 || nodes.iter().all(|n| n.queue_us != 0) {
+                return Dispatch::Wait(None);
+            }
+            let Some((pos, &(_, bytes))) = self
+                .files
+                .iter()
+                .take(4 * PACK_FILES)
+                .enumerate()
+                .find(|(_, (_, n))| *n > self.policy.small_bytes)
+            else {
+                return Dispatch::Wait(None);
+            };
+            let until = *self
+                .small_deadline
+                .get_or_insert_with(|| now.saturating_add(100_000));
+            if now < until {
+                return Dispatch::Wait(Some(until));
+            }
+            let Some(next) = route(bytes) else {
+                return Dispatch::Wait(None);
+            };
+            choice = next;
+            volume = slot(choice.id);
+            input = pos;
+        }
+        if nodes[volume].queue_us != 0 {
+            // Wait up to the predicted finish plus the time this file would
+            // save on that volume. A stalled commit cannot monopolize a tail
+            // that also fits on an idle disk.
+            let Some(free) = self.policy.choose(
+                nodes.iter().filter(|n| n.queue_us == 0),
+                0,
+                u64::MAX,
+                request(self.files[input].1),
+            ) else {
+                return Dispatch::Wait(None);
+            };
+            let service = choice
+                .eta_us
+                .saturating_sub(u128::from(nodes[volume].queue_us));
+            let grace = u64::try_from(free.eta_us.saturating_sub(service)).unwrap_or(u64::MAX);
+            let until = finish[volume].saturating_add(grace);
+            if now < until {
+                return Dispatch::Wait(Some(until));
+            }
+            choice = free;
+            volume = slot(free.id);
+        }
+        // Keep a spinning disk on longer transfers while flash is busy.
+        // A larger file must fit the same route, with enough other work
+        // left to overlap it. Never reorder a tight session budget.
+        let size = self.files[input].1;
+        let disk = nodes[volume];
+        if disk.medium == Medium::Hdd
+            && size > self.policy.small_bytes
+            && self.bulk_left <= disk.available_bytes.min(disk.write_budget_bytes)
+            && nodes
+                .iter()
+                .any(|n| n.medium == Medium::Ssd && n.queue_us > 0)
+            && let Some((pos, &(_, n))) = self
+                .files
+                .iter()
+                .enumerate()
+                .skip(input + 1)
+                .take(PACK_FILES)
+                .find(|(_, (_, n))| *n >= size.saturating_mul(2) && *n <= self.bulk_left / 3)
+            && let Some(larger) = route(n).filter(|c| c.id == choice.id)
+        {
+            choice = larger;
+            input = pos;
+        }
+        Dispatch::Start {
+            volume,
+            input,
+            eta_us: choice.eta_us,
+        }
+    }
+
+    fn take(
+        &mut self,
+        position: usize,
+        node: &Node,
+        pack_files: usize,
+    ) -> io::Result<(Vec<Job<'a>>, u64)> {
+        if position == 0 {
+            self.small_deadline = None;
+        }
+        let job = Job::open(self.files.remove(position).unwrap())?;
+        if job.bytes > self.policy.small_bytes {
+            self.bulk_left = self.bulk_left.saturating_sub(job.bytes);
+        }
+        let mut bytes = job.bytes;
+        let mut jobs = vec![job];
+        if pack_files > 1 && bytes <= self.policy.small_bytes {
+            let mut room = node.available_bytes.min(node.write_budget_bytes) - bytes;
+            let mut skipped = 0;
+            // Collect nearby small sidecars for flash, leaving room for
+            // skipped inputs under both the space and session limits.
+            while jobs.len() < pack_files
+                && skipped + jobs.len() < 2 * PACK_FILES
+                && let Some(&(_, n)) = self.files.get(skipped)
+            {
+                if n > room {
+                    break;
+                }
+                room -= n;
+                if n > self.policy.small_bytes {
+                    if node.medium != Medium::Ssd {
+                        break;
+                    }
+                    skipped += 1;
+                } else {
+                    if bytes + n > PACK_BYTES {
+                        break;
+                    }
+                    let item = Job::open(self.files.remove(skipped).unwrap())?;
+                    bytes += item.bytes;
+                    jobs.push(item);
+                }
+            }
+        }
+        Ok((jobs, bytes))
+    }
+}
+
 pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<()> {
     let start = Instant::now();
     let count = files.len();
     let mut total = 0u128;
+    let mut ssd_count = 0;
+    let mut ssd_bytes = 0u128;
     let ingress = speed(rate)?;
     check(ingress > 0, "invalid ingress")?;
     let _lock = lock(pool)?;
     let root = Path::new(pool);
-    let mut seen = HashSet::new();
-    let policy = Policy::default();
-    let mut bulk_left = 0u64;
-    let mut queue = VecDeque::with_capacity(files.len());
-    for path in files {
-        let name = basename(path)?;
-        check(
-            seen.insert(name)
-                && !root.join("files").join(name).try_exists()?
-                && !root.join("pending").join(name).try_exists()?,
-            "duplicate, committed or pending name",
-        )?;
-        let meta = fs::metadata(path)?;
-        check(meta.is_file(), "source must be regular")?;
-        queue.push_back((path.as_str(), meta.len()));
-        if meta.len() > policy.small_bytes {
-            bulk_left = bulk_left.saturating_add(meta.len());
-        }
-    }
-    drop(seen);
+    let mut queue = ImportQueue::preflight(root, files)?;
     let mut sessions = available(&targets(pool)?, false);
     if kind == Kind::Blake3 {
         sessions.retain(|s| s.indexed);
@@ -386,16 +599,14 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
     // An idle volume can accept another file while a slower disk is still
     // syncing. Never queue two writers on one stream or replay a failed job.
     const LIMIT: usize = 4;
+    let pack_files = pack_limit(idle.len(), LIMIT);
     std::thread::scope(|scope| -> io::Result<()> {
         let (tx, rx) = std::sync::mpsc::sync_channel(LIMIT);
         let mut running = 0;
         let mut sharing = 0u64;
-        let mut delayed = false;
-        while !queue.is_empty() || running != 0 {
-            let mut backfill = false;
-            while running < LIMIT
-                && let Some(&(_, head)) = queue.front()
-            {
+        while !queue.files.is_empty() || running != 0 {
+            let mut wake = None;
+            while running < LIMIT && !queue.files.is_empty() {
                 let now = elapsed_us(epoch);
                 // Local paths consume no LAN share. Their learned rates
                 // already include source reads, hashing and pipe overhead.
@@ -414,68 +625,22 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
                         nodes[i].queue_us = finish[i].saturating_sub(now).max(1);
                     }
                 }
-                let route = |bytes| {
-                    let request = Request {
-                        bytes,
-                        hint: Hint::Auto,
-                        sync: true,
-                    };
-                    let choice = policy.choose_batch(&nodes, 0, request, bulk_left)?;
-                    let slot = nodes.iter().position(|n| n.id == choice.id)?;
-                    Some((slot, choice))
-                };
-                let Some((mut i, mut choice)) = route(head) else {
-                    check(running != 0, "no eligible volume")?;
-                    break;
-                };
-                let mut position = 0;
-                if idle[i].is_none() {
-                    // Do not divert small files off flash. If flash is slow
-                    // to commit, let an idle volume take the next large file
-                    // from one bounded lookahead window, under the same policy.
-                    if head > policy.small_bytes || running == nodes.len() {
+                let (i, position, eta_us) = match queue.plan(&nodes, &finish, now) {
+                    Dispatch::Start {
+                        volume,
+                        input,
+                        eta_us,
+                    } => (volume, input, eta_us),
+                    Dispatch::Wait(deadline) => {
+                        check(running != 0, "no eligible volume")?;
+                        wake = deadline;
                         break;
                     }
-                    let Some((pos, &(_, bytes))) = queue
-                        .iter()
-                        .take(PACK_FILES)
-                        .enumerate()
-                        .find(|(_, (_, size))| *size > policy.small_bytes)
-                    else {
-                        break;
-                    };
-                    let Some((other, next)) = route(bytes).filter(|(idx, _)| idle[*idx].is_some())
-                    else {
-                        break;
-                    };
-                    if !delayed {
-                        backfill = true;
-                        break;
-                    }
-                    (i, choice, position) = (other, next, pos);
-                }
+                };
                 let mut session = idle[i].take().unwrap();
-                let job = Job::open(queue.remove(position).unwrap())?;
-                if job.bytes > policy.small_bytes {
-                    bulk_left = bulk_left.saturating_sub(job.bytes);
-                }
-                let initial = job.bytes;
-                let mut bytes = initial;
-                let mut jobs = vec![job];
-                let limit = PACK_BYTES
-                    .min(nodes[i].available_bytes)
-                    .min(nodes[i].write_budget_bytes);
-                if session.pack && bytes <= policy.small_bytes {
-                    while jobs.len() < PACK_FILES
-                        && queue
-                            .front()
-                            .is_some_and(|&(_, n)| n <= policy.small_bytes && bytes + n <= limit)
-                    {
-                        let item = Job::open(queue.pop_front().unwrap())?;
-                        bytes += item.bytes;
-                        jobs.push(item);
-                    }
-                }
+                let max_files = if session.pack { pack_files } else { 1 };
+                let (jobs, bytes) = queue.take(position, &nodes[i], max_files)?;
+                let initial = jobs[0].bytes;
                 let extra_us =
                     ((bytes - initial) * 1_000_000).div_ceil(nodes[i].profile.bytes_per_second);
                 if shares_ingress(&session) {
@@ -484,12 +649,16 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
                         ingress.min(session.node_for(kind).profile.bytes_per_second);
                 }
                 total += u128::from(bytes);
+                if nodes[i].medium == Medium::Ssd {
+                    ssd_count += jobs.len();
+                    ssd_bytes += u128::from(bytes);
+                }
                 nodes[i].available_bytes -= bytes;
                 if nodes[i].write_budget_bytes != u64::MAX {
                     nodes[i].write_budget_bytes -= bytes;
                 }
                 finish[i] = now
-                    .saturating_add(u64::try_from(choice.eta_us).unwrap_or(u64::MAX))
+                    .saturating_add(u64::try_from(eta_us).unwrap_or(u64::MAX))
                     .saturating_add(extra_us);
                 running += 1;
                 let done = tx.clone();
@@ -501,19 +670,16 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
                     let _ = done.send((i, session, result));
                 });
             }
-            let (i, session, result) = if backfill {
-                match rx.recv_timeout(Duration::from_millis(100)) {
+            let (i, session, result) = if let Some(deadline) = wake {
+                let remaining = deadline.saturating_sub(elapsed_us(epoch));
+                match rx.recv_timeout(Duration::from_micros(remaining)) {
                     Ok(done) => done,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        delayed = true;
-                        continue;
-                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(e) => return Err(io::Error::other(e)),
                 }
             } else {
                 rx.recv().map_err(io::Error::other)?
             };
-            delayed = false;
             result?;
             sharing -= u64::from(shares_ingress(&session));
             idle[i] = Some(session);
@@ -522,6 +688,19 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
         Ok(())
     })?;
     drop(idle);
+    if io::stdout().is_terminal()
+        && nodes.iter().any(|n| n.medium == Medium::Ssd)
+        && nodes.iter().any(|n| n.medium == Medium::Hdd)
+    {
+        let hdd_count = count - ssd_count;
+        println!(
+            "SSD {:.2} MB ({ssd_count} {})   HDD {:.2} MB ({hdd_count} {})",
+            ssd_bytes as f64 / 1e6,
+            file_unit(ssd_count),
+            (total - ssd_bytes) as f64 / 1e6,
+            file_unit(hdd_count)
+        );
+    }
     summary("Stored", count, total, start);
     Ok(())
 }
@@ -658,7 +837,8 @@ pub fn touch(pool: &str, name: &str) {
 /// Reuse up to four connections across windows. Each destination is
 /// published independently after validating its receipt.
 pub fn get(pool: &str, pairs: &[String]) -> io::Result<()> {
-    const READERS: usize = 4;
+    // Include the pipes, queued temporaries and files awaiting publication.
+    let max_readers = (file_limit() / 24).clamp(1, 4);
     let start = Instant::now();
     let count = pairs.len() / 2;
     let mut total = 0u128;
@@ -688,7 +868,7 @@ pub fn get(pool: &str, pairs: &[String]) -> io::Result<()> {
                 Err(_) if !window.is_empty() => break, // publish the earlier prefix first
                 Err(e) => return Err(e),
             };
-            if volumes.len() == READERS && !volumes.contains(&r.id) {
+            if volumes.len() == max_readers && !volumes.contains(&r.id) {
                 break;
             }
             volumes.insert(r.id);
@@ -708,7 +888,7 @@ pub fn get(pool: &str, pairs: &[String]) -> io::Result<()> {
         // Idle SSH workers also cost memory. Drop unused connections before
         // opening the next window if the combined set would exceed the cap.
         let unused = sessions.keys().filter(|id| !volumes.contains(*id)).count();
-        if volumes.len() + unused > READERS {
+        if volumes.len() + unused > max_readers {
             sessions.retain(|id, _| volumes.contains(id));
         }
         export_window(pool, &window, &mut sessions)?;
@@ -912,4 +1092,136 @@ pub fn recover(pool: &str, name: &str) -> io::Result<()> {
     r.session(pool)?
         .fetch(&r.key, r.size, &r.hash, io::sink(), true)?;
     publish(Path::new(pool), &[name])
+}
+
+#[cfg(test)]
+mod scheduling {
+    use super::*;
+    use kura::router::Profile;
+    fn volumes() -> [Node; 2] {
+        let flash = Node {
+            id: 1,
+            medium: Medium::Ssd,
+            profile: Profile {
+                bytes_per_second: 100 * MIB,
+                setup_us: 0,
+                sync_us: Some(0),
+            },
+            writable: true,
+            expires_ms: u64::MAX,
+            available_bytes: 512 * MIB,
+            write_budget_bytes: u64::MAX,
+            queue_us: 10_000,
+        };
+        let mut disk = Node {
+            id: 2,
+            medium: Medium::Hdd,
+            queue_us: 0,
+            ..flash
+        };
+        disk.profile.bytes_per_second = 10 * MIB;
+        [flash, disk]
+    }
+
+    #[test]
+    fn overdue_import_still_checks_idle_volume_limits() {
+        let mut batch = ImportQueue::default();
+        batch.push("video", 2 * MIB);
+        let [flash, disk] = volumes();
+        let finish = [50_000, 0];
+        // The disk needs 200 ms, flash needs 20 ms. Recheck 180 ms
+        // after the original expected completion, even with no new events.
+        assert_eq!(
+            batch.plan(&[flash, disk], &finish, 40_000),
+            Dispatch::Wait(Some(230_000))
+        );
+        let busy = Node {
+            queue_us: 1,
+            ..flash
+        };
+        assert_eq!(
+            batch.plan(&[busy, disk], &finish, 230_000),
+            Dispatch::Start {
+                volume: 1,
+                input: 0,
+                eta_us: 200_000
+            }
+        );
+        for blocked in [
+            Node {
+                available_bytes: 2 * MIB - 1,
+                ..disk
+            },
+            Node {
+                write_budget_bytes: 2 * MIB - 1,
+                ..disk
+            },
+            Node {
+                writable: false,
+                ..disk
+            },
+        ] {
+            assert_eq!(
+                batch.plan(&[busy, blocked], &finish, 250_000),
+                Dispatch::Wait(None)
+            );
+        }
+    }
+
+    #[test]
+    fn waiting_for_other_completions_does_not_reset_the_small_file_timer() {
+        let mut q = ImportQueue::default();
+        q.push("small", 4096);
+        q.push("movie", 8 * MIB);
+        let mut disks = volumes();
+        disks[0].write_budget_bytes = MIB;
+        assert_eq!(
+            q.plan(&disks, &[100_000, 0], 10_000),
+            Dispatch::Wait(Some(110_000))
+        );
+        assert_eq!(
+            q.plan(&disks, &[100_000, 0], 80_000),
+            Dispatch::Wait(Some(110_000))
+        );
+        assert!(matches!(
+            q.plan(&disks, &[100_000, 0], 110_000),
+            Dispatch::Start {
+                volume: 1,
+                input: 1,
+                ..
+            }
+        ));
+        disks[0].queue_us = 0;
+        assert!(matches!(
+            q.plan(&disks, &[100_000, 0], 110_001),
+            Dispatch::Start {
+                volume: 0,
+                input: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn prefer_a_larger_transfer_only_with_backlog_and_spare_room() {
+        let mut q = ImportQueue::default();
+        q.push("jpg", 3 * MIB);
+        q.push("raw", 20 * MIB);
+        let mut disks = volumes();
+        disks[1].profile.bytes_per_second = 40 * MIB;
+        let pick = |q: &mut ImportQueue<'_>, nodes: &[Node]| match q.plan(nodes, &[10_000, 0], 0) {
+            Dispatch::Start {
+                volume: 1, input, ..
+            } => input,
+            other => panic!("expected an idle disk, got {other:?}"),
+        };
+        assert_eq!(pick(&mut q, &disks), 0);
+        q.push("capture", 80 * MIB);
+        assert_eq!(pick(&mut q, &disks), 1);
+        disks[1].write_budget_bytes = 40 * MIB;
+        assert_eq!(pick(&mut q, &disks), 0);
+        disks[1].write_budget_bytes = u64::MAX;
+        disks[1].available_bytes = 40 * MIB;
+        assert_eq!(pick(&mut q, &disks), 0);
+    }
 }

@@ -682,6 +682,31 @@ fn packed_receipts_are_distinct_and_queued_get_stops_at_corruption() {
 }
 
 #[test]
+fn grouping_sidecars_respects_the_budget_for_earlier_files() {
+    let p = Pool::new();
+    p.configure("-", "0");
+    p.write("preview", vec![8; 400 * 1024]);
+    p.write("photo", vec![3; 2400 * 1024]);
+    p.write("notes", vec![9; 400 * 1024]);
+    let out = success(p.cmd(&["put", ".", "90MB/s", "preview", "photo", "notes"]));
+    assert_eq!(out.matches("pack=2 ").count(), 2);
+    for name in ["preview", "photo", "notes"] {
+        p.verify(name, "flash");
+    }
+    // A three-MiB budget fits the first two inputs, but not all three.
+    // Skipping over 'photo' must not consume its share of flash.
+    p.configure("3", "0");
+    for (src, copy) in [("preview", "a"), ("photo", "b"), ("notes", "c")] {
+        fs::copy(p.path(src), p.path(copy)).unwrap();
+    }
+    p.fail(&["put", "--blake3", ".", "90MB/s", "a", "b", "c"]);
+    p.verify("a", "flash");
+    p.verify("b", "flash");
+    assert!(!p.path("files/c").exists());
+    assert!(!p.path("flash/c").exists());
+}
+
+#[test]
 fn packed_import_checks_budget_and_never_replaces_a_foreign_key() {
     let p = Pool::new();
     p.configure("1", "0");

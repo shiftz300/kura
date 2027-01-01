@@ -37,10 +37,17 @@ with sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL) as child:
         Path('second').write_bytes(b'changed during upload')
     reply(b''.join(hashes))
     decision = src.readline()
+    # The worker can flush staging immediately after returning its hashes,
+    # but it has not received the commit decision. No key is visible yet.
+    assert not any(p for p in Path(cmd[2]).iterdir() if not p.name.startswith('.'))
+    assert not list(Path('files').iterdir())
     if phase in ('corrupt', 'changed'):
         assert not decision
     else:
         assert decision == b'COMMIT\n'
+        for row, digest in zip(rows, hashes):
+            size, name = row.decode().strip().split(' ', 1)
+            assert (Path('pending')/name).read_text().split() == [cmd[3], size, digest.decode().strip()]
         if phase == 'partial':
             # Simulate an unrelated writer appearing after READY but before
             # the group commits. The second persist_noclobber must fail.
