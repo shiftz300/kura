@@ -1,7 +1,8 @@
-//! One cold file per pass. The mount and CLI share the same volume protocol.
+//! Move one file at a time. The mount and CLI share the same volume protocol.
 use crate::{
+    checksum::Kind,
     pool::{Record, lock, logical, record, walk},
-    session::{Session, mib, targets},
+    session::{Session, available, mib, targets},
     wire::*,
 };
 use kura::router::{Hint, Medium, Policy, Write as Request};
@@ -20,6 +21,7 @@ pub struct Options {
     pub interval: u64,
     pub cold: u64,
     pub minimum: u64,
+    pub promote: u64,
 }
 
 impl Options {
@@ -29,17 +31,23 @@ impl Options {
             interval: 60,
             cold: 86400,
             minimum: 64 * MIB,
+            promote: 0,
         };
         for a in args {
             match a.split_once('=') {
                 Some(("--cold-secs", n)) => o.cold = number(n)?,
                 Some(("--min-mib", n)) => o.minimum = mib(n)?,
+                Some(("--promote-mib", n)) => o.promote = mib(n)?,
                 Some(("--interval-secs", n)) => o.interval = number(n)?,
                 Some(("--ingress-mib", n)) => o.ingress = mib(n)?,
                 _ => return Err(io::Error::other("invalid pool option")),
             }
         }
         check(o.ingress > 0, "zero ingress")?;
+        check(
+            o.promote == 0 || (o.interval != 0 && o.cold != 0),
+            "promotion requires background migration and a nonzero cooling time",
+        )?;
         Ok(o)
     }
 }
@@ -70,9 +78,22 @@ pub fn replace(
     File::open(parent)?.sync_all()
 }
 
+#[cfg(target_os = "linux")]
 pub fn pick(sessions: &mut [Session], size: u64, ingress: u64) -> io::Result<&mut Session> {
+    pick_for(sessions, size, ingress, Kind::Sha256, None)
+}
+fn pick_for(
+    sessions: &mut [Session],
+    size: u64,
+    ingress: u64,
+    kind: Kind,
+    medium: Option<Medium>,
+) -> io::Result<&mut Session> {
     let mut candidates = Vec::new();
     for s in &mut *sessions {
+        if (kind == Kind::Blake3 && !s.indexed) || medium.is_some_and(|m| m != s.node.medium) {
+            continue;
+        }
         if s.refreshed.elapsed() >= Duration::from_secs(10) && s.refresh().is_err() {
             s.node.writable = false;
         }
@@ -149,6 +170,7 @@ pub fn resume(pool: &str) -> io::Result<()> {
 }
 
 pub fn once(pool: &str, opts: Options) -> io::Result<()> {
+    check(opts.promote == 0, "promotion requires a live mount")?;
     let _lock = lock(pool)?;
     resume(pool)?;
     let mut disks = Vec::new();
@@ -158,6 +180,7 @@ pub fn once(pool: &str, opts: Options) -> io::Result<()> {
         &Active::default(),
         &mut disks,
         &mut HashMap::new(),
+        None,
     )
 }
 
@@ -167,6 +190,7 @@ pub fn cycle(
     active: &Active,
     disks: &mut Vec<Session>,
     sources: &mut HashMap<u64, Session>,
+    hot: Option<(String, Record)>,
 ) -> io::Result<()> {
     let root = Path::new(pool);
     check(
@@ -182,34 +206,48 @@ pub fn cycle(
     if flash.is_empty() || !nodes.iter().any(|t| t.medium == Medium::Hdd) {
         return Ok(());
     }
-    let mut candidate = None;
     let files = root.join("files");
-    walk(&files, "", &mut |name| {
-        if active.lock().unwrap().contains(name)
-            || !cold(&files.join(name), opts.cold)?
-            || root.join("pending").join(name).try_exists()?
-        {
-            return Ok(false);
-        }
-        let r = record(pool, name)?;
-        if flash.contains(&r.id) && r.size >= opts.minimum {
-            candidate = Some((name.to_string(), r));
-            return Ok(true);
-        }
-        Ok(false)
-    })?;
-    let Some((name, old)) = candidate else {
-        return Ok(());
-    };
-    if disks.is_empty() {
-        disks.extend(
-            nodes
+    let (name, old, medium) = if let Some((name, old)) = hot {
+        if old.size > opts.promote
+            || !nodes
                 .iter()
-                .filter(|t| t.medium == Medium::Hdd)
-                .filter_map(|t| t.shared().ok()),
-        );
+                .any(|t| t.id == old.id && t.medium == Medium::Hdd)
+            || active.lock().unwrap().contains(&name)
+            || !record(pool, &name).is_ok_and(|r| r == old)
+            || root.join("pending").join(&name).try_exists()?
+            || cold(&files.join(&name), opts.cold)?
+        {
+            return Ok(());
+        }
+        (name, old, Medium::Ssd)
+    } else {
+        let mut candidate = None;
+        walk(&files, "", &mut |name| {
+            if active.lock().unwrap().contains(name)
+                || !cold(&files.join(name), opts.cold)?
+                || root.join("pending").join(name).try_exists()?
+            {
+                return Ok(false);
+            }
+            let r = record(pool, name)?;
+            if flash.contains(&r.id) && r.size >= opts.minimum {
+                candidate = Some((name.to_string(), r, Medium::Hdd));
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        let Some(c) = candidate else { return Ok(()) };
+        c
+    };
+    if !disks.iter().any(|s| s.node.medium == medium) {
+        let destinations: Vec<_> = nodes.into_iter().filter(|t| t.medium == medium).collect();
+        disks.extend(available(&destinations, true));
     }
-    let dst = pick(disks, old.size, opts.ingress)?;
+    let kind = Kind::parse(&old.hash)?;
+    if kind == Kind::Blake3 && !disks.iter().any(|s| s.node.medium == medium && s.indexed) {
+        return Err(io::Error::other("indexed files require a KURA4 target"));
+    }
+    let dst = pick_for(disks, old.size, opts.ingress, kind, Some(medium))?;
     dst.migration = true;
     let src = old.reader(pool, sources)?;
     let new = Record {
@@ -218,7 +256,7 @@ pub fn cycle(
         ..old.clone()
     };
     src.begin_read(&old.key, old.size, false)?;
-    dst.upload(&new.key, old.size, &mut src.input, |hash| {
+    dst.upload(&new.key, old.size, &mut src.channel, kind, |hash| {
         check(hash == old.hash, "migration checksum mismatch")?;
         // The destination has not published anything yet. Persist both names
         // before allowing the worker to commit, including across a lost ACK.
@@ -235,7 +273,7 @@ pub fn cycle(
         let busy = active.lock().unwrap();
         if busy.contains(&name)
             || !record(pool, &name).is_ok_and(|r| r == old)
-            || !cold(&path, opts.cold)?
+            || cold(&path, opts.cold)? != (medium == Medium::Hdd)
         {
             drop(busy);
             dst.checked(&new.key, &new.hash, true)?;

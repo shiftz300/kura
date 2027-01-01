@@ -8,3 +8,6 @@ __pycache__/
 /target/
 
 /boards/cyd/target/
+
+# Kura node identities
+key.der

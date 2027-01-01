@@ -1,5 +1,6 @@
 use crate::{
-    session::{Session, mib, targets},
+    checksum::Kind,
+    session::{Session, available, dial, mib, targets},
     wire::*,
 };
 use kura::router::{Hint, Policy, Write as Request};
@@ -14,11 +15,11 @@ use std::{
 
 pub fn status(pool: &str) -> io::Result<()> {
     let mut ok = true;
-    for target in targets(pool)? {
-        match target.shared() {
+    for (id, result) in dial(&targets(pool)?, true) {
+        match result {
             Ok(s) => println!(
                 "{} {:?} writable={} available={} budget={} Bps={} setup_us={} sync_us={}",
-                target.id,
+                id,
                 s.node.medium,
                 s.node.writable,
                 s.node.available_bytes,
@@ -29,7 +30,7 @@ pub fn status(pool: &str) -> io::Result<()> {
             ),
             Err(e) => {
                 ok = false;
-                eprintln!("{} unavailable: {e}", target.id);
+                eprintln!("{id} unavailable: {e}");
             }
         }
     }
@@ -101,7 +102,7 @@ impl<'a> Job<'a> {
         let initial = file.metadata()?;
         let start = Instant::now();
         let upload = |session: &mut Session, key: &str| {
-            session.upload(key, bytes, &file, |hash| {
+            session.upload(key, bytes, &file, Kind::Sha256, |hash| {
                 let current = file.metadata()?;
                 check(
                     current.len() == bytes && current.modified()? == initial.modified()?,
@@ -178,67 +179,75 @@ pub fn put(pool: &str, rate: &str, files: &[String]) -> io::Result<()> {
         )?;
         check(fs::metadata(path)?.is_file(), "source must be regular")?;
     }
-    let mut sessions: Vec<_> = targets(pool)?
-        .into_iter()
-        .filter_map(|target| {
-            target
-                .connect()
-                .map_err(|e| eprintln!("{} unavailable: {e}", target.id))
-                .ok()
-        })
-        .collect();
+    let sessions = available(&targets(pool)?, false);
+    let mut nodes: Vec<_> = sessions.iter().map(|s| s.node).collect();
+    let mut idle: Vec<_> = sessions.into_iter().map(Some).collect();
+    let mut finish = vec![0u64; idle.len()];
+    let epoch = Instant::now();
     let policy = Policy::default();
-    let mut files = files.iter().peekable();
-    while files.peek().is_some() {
-        for s in &mut sessions {
-            if s.refreshed.elapsed().as_secs() >= 10 {
-                s.refresh()?;
-            }
-        }
-        let mut nodes: Vec<_> = sessions.iter().map(|s| s.node).collect();
-        let mut jobs: Vec<Option<Job>> = (0..nodes.len()).map(|_| None).collect();
-        // One exclusive reservation per volume per wave. Don't force the next
-        // file onto a slower node just because its preferred node is busy.
-        for slot in 0..4 {
-            let Some(path) = files.peek() else { break };
-            let job = Job::open(path)?;
-            let request = Request {
-                bytes: job.bytes,
-                hint: Hint::Auto,
-                sync: true,
-            };
-            let Some(choice) = policy.choose(&nodes, 0, (ingress / (slot + 1)).max(1), request)
-            else {
-                check(slot != 0, "no eligible volume")?;
-                break;
-            };
-            let index = nodes.iter().position(|n| n.id == choice.id).unwrap();
-            if jobs[index].is_some() {
-                break;
-            }
-            let n = &mut nodes[index];
-            n.queue_us = choice.eta_us.min(u128::from(u64::MAX)) as u64;
-            n.available_bytes -= job.bytes;
-            n.write_budget_bytes -= job.bytes;
-            jobs[index] = Some(job);
-            files.next();
-        }
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for (s, job) in sessions.iter_mut().zip(jobs) {
-                if let Some(job) = job {
-                    handles.push(scope.spawn(move || job.import(root, s)));
+    let mut files = files.iter().map(|p| Job::open(p));
+    let mut next = files.next().transpose()?;
+    // An idle volume can accept another file while a slower disk is still
+    // syncing. Never queue two writers on one stream or replay a failed job.
+    const LIMIT: usize = 4;
+    std::thread::scope(|scope| -> io::Result<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(LIMIT);
+        let mut running = 0;
+        while next.is_some() || running != 0 {
+            while running < LIMIT
+                && let Some(job) = next.as_ref()
+            {
+                let now = elapsed_us(epoch);
+                for (i, slot) in idle.iter_mut().enumerate() {
+                    if let Some(s) = slot {
+                        if s.refreshed.elapsed().as_secs() >= 10 {
+                            s.refresh()?;
+                        }
+                        nodes[i] = s.node;
+                    } else {
+                        nodes[i].queue_us = finish[i].saturating_sub(now);
+                    }
                 }
+                let request = Request {
+                    bytes: job.bytes,
+                    hint: Hint::Auto,
+                    sync: true,
+                };
+                let rate = (ingress / (running as u64 + 1)).max(1);
+                let Some(choice) = policy.choose(&nodes, 0, rate, request) else {
+                    check(running != 0, "no eligible volume")?;
+                    break;
+                };
+                let i = nodes.iter().position(|n| n.id == choice.id).unwrap();
+                let Some(mut session) = idle[i].take() else {
+                    // Avoid forcing a small file onto a slow disk just
+                    // because the preferred volume is finishing a request.
+                    break;
+                };
+                let job = next.take().unwrap();
+                nodes[i].available_bytes -= job.bytes;
+                if nodes[i].write_budget_bytes != u64::MAX {
+                    nodes[i].write_budget_bytes -= job.bytes;
+                }
+                finish[i] = now.saturating_add(u64::try_from(choice.eta_us).unwrap_or(u64::MAX));
+                running += 1;
+                let done = tx.clone();
+                scope.spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job.import(root, &mut session)
+                    }))
+                    .unwrap_or_else(|_| Err(io::Error::other("import panicked")));
+                    let _ = done.send((i, session, result));
+                });
+                next = files.next().transpose()?;
             }
-            for handle in handles {
-                handle
-                    .join()
-                    .map_err(|_| io::Error::other("import panicked"))??;
-            }
-            Ok::<_, io::Error>(())
-        })?;
-    }
-    Ok(())
+            let (i, session, result) = rx.recv().map_err(io::Error::other)?;
+            result?;
+            idle[i] = Some(session);
+            running -= 1;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -255,10 +264,7 @@ impl Record {
         let id = number(fields.next().unwrap_or(""))?;
         let size = number(fields.next().unwrap_or(""))?;
         let hash = fields.next().unwrap_or("");
-        check(
-            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid digest",
-        )?;
+        Kind::parse(hash)?;
         let key = fields.next().unwrap_or(name);
         name_ok(key)?;
         Ok(Self {

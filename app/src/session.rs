@@ -1,13 +1,15 @@
-use crate::wire::*;
+use crate::{checksum::Kind, wire::*};
 use kura::router::{Medium, Node, Profile};
 use std::{
+    collections::HashSet,
     env, fs,
-    io::{self, BufReader, Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Clone)]
 pub struct Target {
     pub id: u64,
     pub medium: Medium,
@@ -15,9 +17,34 @@ pub struct Target {
     speed: u64,
     floor: u64,
     budget: u64,
-    host: String,
-    program: String,
-    root: String,
+    endpoint: Endpoint,
+}
+
+#[derive(Clone)]
+enum Endpoint {
+    Local {
+        root: String,
+    },
+    Ssh {
+        host: String,
+        program: String,
+        root: String,
+    },
+    Tls {
+        addr: std::net::SocketAddr,
+        identity: PathBuf,
+        peer: PathBuf,
+    },
+}
+
+impl Endpoint {
+    fn transport(&self) -> &'static str {
+        match self {
+            Self::Local { .. } => "local",
+            Self::Ssh { .. } => "ssh",
+            Self::Tls { .. } => "tls",
+        }
+    }
 }
 
 pub fn mib(value: &str) -> io::Result<u64> {
@@ -28,6 +55,7 @@ pub fn mib(value: &str) -> io::Result<u64> {
 
 pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
     let mut targets = Vec::new();
+    let mut ids = HashSet::new();
     for entry in fs::read_to_string(std::path::Path::new(pool).join("nodes"))?.lines() {
         let entry = entry.trim();
         if entry.is_empty() || entry.starts_with('#') {
@@ -40,10 +68,7 @@ pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
             ));
         };
         let id = number(id)?;
-        check(
-            !targets.iter().any(|t: &Target| t.id == id),
-            "duplicate volume ID",
-        )?;
+        check(ids.insert(id), "duplicate volume ID")?;
         let medium = match kind {
             "ssd" => Medium::Ssd,
             "hdd" => Medium::Hdd,
@@ -51,8 +76,20 @@ pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
         };
         let speed = mib(speed)?;
         check(speed > 0, "invalid initial speed")?;
-        check(root.starts_with('/'), "absolute root required")?;
-        if host != "-" {
+        check(
+            root.starts_with('/'),
+            "absolute volume or certificate path required",
+        )?;
+        let endpoint = if host == "-" {
+            Endpoint::Local { root: root.into() }
+        } else if let Some(addr) = host.strip_prefix("tls://") {
+            check(program.starts_with('/'), "absolute identity path required")?;
+            Endpoint::Tls {
+                addr: addr.parse().map_err(io::Error::other)?,
+                identity: program.into(),
+                peer: root.into(),
+            }
+        } else {
             // SSH passes a command string to a remote shell. Only simple tokens are allowed.
             let simple = |s: &str| {
                 s.bytes()
@@ -68,7 +105,12 @@ pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
                     "unsafe remote path",
                 )?;
             }
-        }
+            Endpoint::Ssh {
+                host: host.into(),
+                program: program.into(),
+                root: root.into(),
+            }
+        };
         targets.push(Target {
             id,
             medium,
@@ -80,29 +122,61 @@ pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
             } else {
                 mib(budget)?
             },
-            host: host.into(),
-            program: program.into(),
-            root: root.into(),
+            endpoint,
         });
     }
     check(!targets.is_empty(), "empty node list")?;
     Ok(targets)
 }
 
+// Open independent nodes concurrently, keeping the configuration order
+// and limiting the number of concurrent handshakes on small machines.
+pub fn dial(nodes: &[Target], shared: bool) -> Vec<(u64, io::Result<Session>)> {
+    let mut out = Vec::with_capacity(nodes.len());
+    let open = |t: &Target| if shared { t.shared() } else { t.connect() };
+    for chunk in nodes.chunks(4) {
+        if let [one] = chunk {
+            out.push((one.id, open(one)));
+            continue;
+        }
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = chunk
+                .iter()
+                .map(|t| (t.id, scope.spawn(|| open(t))))
+                .collect();
+            for (id, job) in jobs {
+                out.push((
+                    id,
+                    job.join()
+                        .unwrap_or_else(|_| Err(io::Error::other("connection panicked"))),
+                ));
+            }
+        });
+    }
+    out
+}
+
+pub fn available(nodes: &[Target], shared: bool) -> Vec<Session> {
+    dial(nodes, shared)
+        .into_iter()
+        .filter_map(|(id, result)| result.map_err(|e| eprintln!("{id} unavailable: {e}")).ok())
+        .collect()
+}
+
 pub struct Session {
-    pub input: BufReader<ChildStdout>,
-    pub output: ChildStdin,
+    pub channel: Channel,
     // Close both pipes before waiting, including on a partially consumed GET.
-    _reap: Reap,
+    _reap: Option<Reap>,
     pub node: Node,
     pub floor: u64,
     pub refreshed: Instant,
-    stats: PathBuf,
-    seed: u64,
+    target: Target,
+    shared: bool,
     pub capacity: u64,
     save_at: Option<Instant>,
     dirty: bool,
     pub migration: bool,
+    pub indexed: bool,
     #[cfg(target_os = "linux")]
     pub patch_supported: bool,
 }
@@ -140,6 +214,11 @@ impl Target {
             setup_us: next()?,
             sync_us: Some(next()?),
         };
+        match fields.next() {
+            Some(tag) if tag != self.endpoint.transport() => return None,
+            None if matches!(self.endpoint, Endpoint::Tls { .. }) => return None,
+            _ => {}
+        }
         (profile.bytes_per_second != 0).then_some(profile)
     }
 
@@ -151,42 +230,65 @@ impl Target {
         self.start("serve-shared")
     }
 
-    fn start(&self, op: &str) -> io::Result<Session> {
-        let mut cmd = if self.host == "-" {
-            Command::new(env::current_exe()?)
-        } else {
-            let mut ssh = Command::new("ssh");
-            ssh.args([
-                "-T",
-                "-oBatchMode=yes",
-                "-oStrictHostKeyChecking=yes",
-                "-oConnectTimeout=5",
-                "-oServerAliveInterval=10",
-                "-oServerAliveCountMax=3",
-                "-oClearAllForwardings=yes",
-                &self.host,
-                &self.program,
-            ]);
-            ssh
+    fn open(&self, op: &str) -> io::Result<(Channel, Option<Reap>)> {
+        let (mut cmd, root) = match &self.endpoint {
+            Endpoint::Tls {
+                addr,
+                identity,
+                peer,
+            } => {
+                return Ok((
+                    crate::tls::connect(*addr, identity, peer, self.id, op)?,
+                    None,
+                ));
+            }
+            Endpoint::Local { root } => (Command::new(env::current_exe()?), root),
+            Endpoint::Ssh {
+                host,
+                program,
+                root,
+            } => {
+                let mut ssh = Command::new("ssh");
+                ssh.args([
+                    "-T",
+                    "-oBatchMode=yes",
+                    "-oStrictHostKeyChecking=yes",
+                    "-oConnectTimeout=5",
+                    "-oServerAliveInterval=10",
+                    "-oServerAliveCountMax=3",
+                    "-oClearAllForwardings=yes",
+                    host,
+                    program,
+                ]);
+                (ssh, root)
+            }
         };
         let mut child = cmd
             .arg(op)
-            .arg(&self.root)
+            .arg(root)
             .arg(self.id.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
+        let io = channel(Pipes(
+            child.stdout.take().unwrap(),
+            child.stdin.take().unwrap(),
+        ));
+        Ok((io, Some(Reap(child))))
+    }
+    fn start(&self, op: &str) -> io::Result<Session> {
+        let (channel, reap) = self.open(op)?;
         let mut state = Session {
-            input: BufReader::new(child.stdout.take().unwrap()),
-            output: child.stdin.take().unwrap(),
-            _reap: Reap(child),
+            channel,
+            _reap: reap,
             floor: self.floor,
-            stats: self.stats.clone(),
-            seed: self.speed,
+            target: self.clone(),
+            shared: op == "serve-shared",
             capacity: 0,
             save_at: None,
             dirty: false,
             migration: false,
+            indexed: false,
             #[cfg(target_os = "linux")]
             patch_supported: false,
             refreshed: Instant::now(),
@@ -209,15 +311,22 @@ impl Target {
                 },
             },
         };
-        let hello = line(&mut state.input)?;
+        let hello = line(&mut state.channel)?;
+        let (version, details) = hello
+            .split_once(' ')
+            .ok_or_else(|| io::Error::other("invalid hello"))?;
+        check(
+            matches!(version, VERSION | "KURA3" | "KURA2"),
+            "unsupported protocol",
+        )?;
+        state.indexed = version == VERSION;
         #[cfg(target_os = "linux")]
         {
-            state.patch_supported = hello.starts_with(&format!("{VERSION} "));
+            state.patch_supported = version != "KURA2";
         }
-        let free = hello
-            .strip_prefix(&format!("{VERSION} {} ", self.id))
-            .or_else(|| hello.strip_prefix(&format!("KURA2 {} ", self.id)))
-            .ok_or_else(|| io::Error::other("wrong volume or protocol"))?;
+        let free = details
+            .strip_prefix(&format!("{} ", self.id))
+            .ok_or_else(|| io::Error::other("wrong volume"))?;
         let (free, total) = free.split_once(' ').unwrap_or((free, free));
         state.capacity = number(total)?.saturating_sub(self.floor);
         state.set_free(number(free)?);
@@ -227,25 +336,62 @@ impl Target {
 }
 
 impl Session {
+    // Retry only idempotent reads before any bytes are returned to the caller.
+    // Reconnect to the same authenticated volume and retain the write budget.
+    fn read_request<T>(
+        &mut self,
+        mut read: impl FnMut(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        use io::ErrorKind::*;
+        match read(self) {
+            Err(e)
+                if self.shared
+                    && matches!(
+                        e.kind(),
+                        UnexpectedEof
+                            | BrokenPipe
+                            | ConnectionReset
+                            | ConnectionAborted
+                            | NotConnected
+                            | TimedOut
+                            | WouldBlock
+                    ) =>
+            {
+                let mut replacement = self.target.shared()?;
+                replacement.node.write_budget_bytes = self.node.write_budget_bytes;
+                replacement.node.profile = self.node.profile;
+                replacement.migration = self.migration;
+                replacement.dirty = std::mem::take(&mut self.dirty);
+                replacement.save_at = self.save_at;
+                *self = replacement;
+                read(self)
+            }
+            result => result,
+        }
+    }
+
     pub fn checked(&mut self, key: &str, hash: &str, retire: bool) -> io::Result<()> {
         name_ok(key)?;
         let op = if retire { "RETIRE" } else { "CHECK" };
-        send(&mut self.output, &format!("{op} {hash} {key}"))?;
-        expect(&mut self.input, "OK")
+        send(self.channel.get_mut(), &format!("{op} {hash} {key}"))?;
+        expect(&mut self.channel, "OK")
     }
 
     #[cfg(target_os = "linux")]
     pub fn range(&mut self, key: &str, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         name_ok(key)?;
-        for (i, chunk) in buf.chunks_mut(BLOCK).enumerate() {
-            send(
-                &mut self.output,
-                &format!("READ {} {} {key}", offset + (i * BLOCK) as u64, chunk.len()),
-            )?;
-            expect(&mut self.input, "DATA")?;
-            self.input.read_exact(chunk)?;
-        }
-        Ok(())
+        self.read_request(|link| {
+            let limit = if link.indexed { MIB as usize } else { BLOCK };
+            for (i, chunk) in buf.chunks_mut(limit).enumerate() {
+                send(
+                    link.channel.get_mut(),
+                    &format!("READ {} {} {key}", offset + (i * limit) as u64, chunk.len()),
+                )?;
+                expect(&mut link.channel, "DATA")?;
+                link.channel.read_exact(chunk)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn set_free(&mut self, free: u64) {
@@ -255,8 +401,11 @@ impl Session {
     }
 
     pub fn refresh(&mut self) -> io::Result<()> {
-        send(&mut self.output, "STAT")?;
-        let free = number(&line(&mut self.input)?)?;
+        self.refreshed = Instant::now();
+        let free = self.read_request(|link| {
+            send(link.channel.get_mut(), "STAT")?;
+            number(&line(&mut link.channel)?)
+        })?;
         self.set_free(free);
         Ok(())
     }
@@ -264,8 +413,10 @@ impl Session {
     pub fn begin_read(&mut self, name: &str, size: u64, recovery: bool) -> io::Result<()> {
         name_ok(name)?;
         let cmd = if recovery { "RECOVER" } else { "GET" };
-        send(&mut self.output, &format!("{cmd} {size} {name}"))?;
-        expect(&mut self.input, &format!("DATA {size}"))
+        self.read_request(|link| {
+            send(link.channel.get_mut(), &format!("{cmd} {size} {name}"))?;
+            expect(&mut link.channel, &format!("DATA {size}"))
+        })
     }
 
     pub fn fetch(
@@ -277,7 +428,8 @@ impl Session {
         recovery: bool,
     ) -> io::Result<()> {
         self.begin_read(name, size, recovery)?;
-        let actual = stream(&mut self.input, size, |_, bytes| dest.write_all(bytes))?;
+        let actual =
+            Kind::parse(hash)?.stream(&mut self.channel, size, |_, bytes| dest.write_all(bytes))?;
         check(actual == hash, "readback checksum mismatch")
     }
 
@@ -290,21 +442,22 @@ impl Session {
         }
     }
     fn save_profile(&self) -> io::Result<()> {
-        let dir = self.stats.parent().unwrap();
+        let dir = self.target.stats.parent().unwrap();
         fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         let p = self.node.profile;
         writeln!(
             file,
-            "{} {} {} {} {} {}",
+            "{} {} {} {} {} {} {}",
             now(),
-            self.seed,
+            self.target.speed,
             u8::from(self.node.medium == Medium::Ssd),
             p.bytes_per_second,
             p.setup_us,
-            p.sync_us.unwrap_or(0)
+            p.sync_us.unwrap_or(0),
+            self.target.endpoint.transport()
         )?;
-        file.persist(&self.stats).map_err(|e| e.error)?;
+        file.persist(&self.target.stats).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -315,6 +468,7 @@ impl Session {
         name: &str,
         bytes: u64,
         input: impl Read,
+        kind: Kind,
         before_commit: impl FnOnce(&str) -> io::Result<()>,
     ) -> io::Result<(String, u64, u64, u64)> {
         name_ok(name)?;
@@ -326,23 +480,30 @@ impl Session {
         )?;
 
         let start = Instant::now();
-        let out = &mut self.output;
-        send(out, &format!("PUT {bytes} {} {name}", self.floor))?;
-        match line(&mut self.input)?.as_str() {
+        check(
+            kind == Kind::Sha256 || self.indexed,
+            "target needs KURA4 to receive a BLAKE3 file",
+        )?;
+        let op = if kind == Kind::Sha256 { "PUT" } else { "BPUT" };
+        send(
+            self.channel.get_mut(),
+            &format!("{op} {bytes} {} {name}", self.floor),
+        )?;
+        match line(&mut self.channel)?.as_str() {
             "READY" => {}
             "EXISTS" => return Err(io::ErrorKind::AlreadyExists.into()),
             _ => return Err(io::Error::other("volume rejected PUT")),
         }
         let setup = elapsed_us(start);
         let payload = Instant::now();
-        let hash = stream(input, bytes, |_, b| out.write_all(b))?;
-        out.flush()?;
-        expect(&mut self.input, &hash)?;
+        let hash = kind.stream(input, bytes, |_, b| self.channel.get_mut().write_all(b))?;
+        self.channel.get_mut().flush()?;
+        expect(&mut self.channel, &hash)?;
         let transfer = elapsed_us(payload);
         before_commit(&hash)?;
         let sync_start = Instant::now();
-        send(out, "COMMIT")?;
-        let ack = line(&mut self.input)?;
+        send(self.channel.get_mut(), "COMMIT")?;
+        let ack = line(&mut self.channel)?;
         let free = number(
             ack.strip_prefix("DONE ")
                 .ok_or_else(|| io::Error::other("commit not confirmed"))?,
@@ -384,6 +545,14 @@ impl Drop for Session {
 
 #[cfg(target_os = "linux")]
 impl Session {
+    pub fn write_kind(&self, size: u64) -> Kind {
+        if self.indexed && size >= MIB {
+            Kind::Blake3
+        } else {
+            Kind::Sha256
+        }
+    }
+
     pub fn patch(
         &mut self,
         base: &crate::pool::Record,
@@ -405,16 +574,22 @@ impl Session {
                 && size <= self.node.write_budget_bytes,
             "patch exceeds capacity or budget",
         )?;
+        let kind = self.write_kind(size);
+        let op = if kind == Kind::Sha256 {
+            "PATCH"
+        } else {
+            "BPATCH"
+        };
         let request = format!(
-            "PATCH {} {keep} {size} {} {} {} {key} {}",
+            "{op} {} {keep} {size} {} {} {} {key} {}",
             base.size,
             ranges.len(),
             self.floor,
             base.hash,
             base.key
         );
-        send(&mut self.output, &request)?;
-        expect(&mut self.input, "READY")?;
+        send(self.channel.get_mut(), &request)?;
+        expect(&mut self.channel, "READY")?;
         let mut payload = Sha256::new();
         let mut buf = vec![0; BLOCK];
         for range in ranges {
@@ -423,27 +598,24 @@ impl Session {
             header[..8].copy_from_slice(&pos.to_be_bytes());
             header[8..].copy_from_slice(&range.end.to_be_bytes());
             payload.update(header);
-            self.output.write_all(&header)?;
+            self.channel.get_mut().write_all(&header)?;
             while pos < range.end {
                 let n = (range.end - pos).min(BLOCK as u64) as usize;
                 file.read_exact_at(&mut buf[..n], pos)?;
                 payload.update(&buf[..n]);
-                self.output.write_all(&buf[..n])?;
+                self.channel.get_mut().write_all(&buf[..n])?;
                 pos += n as u64;
             }
         }
-        self.output.flush()?;
-        expect(&mut self.input, &hex_digest(payload))?;
-        send(&mut self.output, "COMMIT")?;
-        let ack = line(&mut self.input)?;
+        self.channel.get_mut().flush()?;
+        expect(&mut self.channel, &hex_digest(payload))?;
+        send(self.channel.get_mut(), "COMMIT")?;
+        let ack = line(&mut self.channel)?;
         let (free, digest) = ack
             .strip_prefix("DONE ")
             .and_then(|s| s.split_once(' '))
             .ok_or_else(|| io::Error::other("patch commit not confirmed"))?;
-        check(
-            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid digest",
-        )?;
+        check(Kind::parse(digest)? == kind, "invalid digest")?;
         self.set_free(number(free)?);
         // Charge the full version conservatively: fallback copies can be physical.
         if self.node.write_budget_bytes != u64::MAX {

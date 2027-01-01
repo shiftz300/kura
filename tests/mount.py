@@ -264,6 +264,103 @@ def stress():
     print("shared handles, remount OK")
 
 
+def stale_index():
+    receipt = catalog / "files" / "indexed"
+    data = bytearray(os.urandom(2 * 1024 * 1024 + 79))
+    with mounted(0):
+        path = mount / "indexed"
+        path.write_bytes(data)
+        with path.open("r+b", buffering=0) as f:
+            f.seek(1300)
+            f.write(b"first")
+            data[1300:1305] = b"first"
+            os.fsync(f.fileno())
+        before = receipt.read_bytes()
+        node, _, digest, key = before.decode().split()
+        assert digest.startswith("b3:")
+        assert node == (base / "flash/.kura-id").read_text().strip()
+        physical = base / "flash" / key
+        assert physical.read_bytes() == data
+        # Same length, same mtime, different block from the next write.
+        st = physical.stat()
+        time.sleep(.02)
+        with physical.open("r+b") as raw:
+            raw.seek(-2, 2)
+            raw.write(bytes([data[-2] ^ 1]))
+        os.utime(physical, ns=(st.st_atime_ns, st.st_mtime_ns))
+        try:
+            with path.open("r+b", buffering=0) as f:
+                f.write(b"unexpected")
+                os.fsync(f.fileno())
+                raise AssertionError("edited a corrupt version from the index")
+        except OSError:
+            pass
+        assert receipt.read_bytes() == before
+        assert physical.exists() and physical.read_bytes()[:10] == data[:10]
+        physical.write_bytes(data)
+    run("get", catalog, "indexed", base / "verified-indexed")
+    assert (base / "verified-indexed").read_bytes() == data
+    print("same-size corruption invalidates the edit index OK")
+
+
+def reconnect():
+    nodes = catalog / "nodes"
+    previous = nodes.read_text()
+    volume = base / "reconnect-volume"
+    vol = run("init", volume)
+    for label in ["server", "client", "foreign"]:
+        run("identity", base / label)
+
+    def start(address, who):
+        proc = subprocess.Popen([kura, "listen", volume, address, base / who,
+                                 base / "client/cert.der"], stdout=subprocess.PIPE, text=True)
+        hello = proc.stdout.readline().split()
+        assert len(hello) == 3 and hello[0] == "LISTEN" and hello[2] == vol, hello
+        return proc, hello[1]
+
+    def stop(proc):
+        proc.terminate()
+        proc.wait(timeout=10)
+
+    server, addr = start("127.0.0.1:0", "server")
+    try:
+        nodes.write_text(f"{vol} ssd 100 0 3 tls://{addr} {base}/client {base}/server/cert.der\n")
+        payload = os.urandom(2 << 20)
+        with mounted(0):
+            path = mount / "resume"
+            path.write_bytes(payload)
+            with path.open("rb", buffering=0) as reader:
+                assert reader.read(4096) == payload[:4096]
+                stop(server)
+                server, _ = start(addr, "foreign")
+                reader.seek(524288)
+                try:
+                    reader.read(4096)
+                    raise AssertionError("accepted a replacement certificate")
+                except OSError:
+                    pass
+                stop(server)
+                server, _ = start(addr, "server")
+                reader.seek(524288)
+                assert reader.read(4096) == payload[524288:528384]
+            assert path.read_bytes() == payload
+            try:
+                with (mount / "too-large").open("wb", buffering=0) as f:
+                    f.write(payload)
+                    os.fsync(f.fileno())
+                    raise AssertionError("reconnection reset the write budget")
+            except OSError:
+                pass
+            assert not (catalog / "files/too-large").exists()
+            assert path.read_bytes() == payload
+        run("get", catalog, "resume", base / "verified-resume")
+        assert (base / "verified-resume").read_bytes() == payload
+        print("TLS restart, certificate rejection and retained budget OK")
+    finally:
+        stop(server)
+        nodes.write_text(previous)
+
+
 def isolation():
     flash = base / "flash"
     (catalog / "nodes").write_text((catalog / "nodes").read_text().splitlines()[0] + "\n")
@@ -314,6 +411,8 @@ try:
     random_write_cost()
     edit_overlay()
     stress()
+    stale_index()
+    reconnect()
     isolation()
 finally:
     if not mount.is_mount():

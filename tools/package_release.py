@@ -6,7 +6,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PLATFORMS = ("linux-x64", "windows-x64", "macos-arm64", "macos-x64", "cyd-esp32")
+PLATFORMS = ("linux-x64", "linux-arm64", "windows-x64", "macos-arm64", "macos-x64", "cyd-esp32")
 
 
 DESKTOP_PROGRAMS = ("kura",)

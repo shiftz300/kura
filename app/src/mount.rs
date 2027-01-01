@@ -2,10 +2,11 @@
 use crate::{
     migration::{self, Active, Options, replace},
     pool::{self, Record, logical, record, touch},
-    session::{Session as Link, targets},
+    session::{Session as Link, available, targets},
     wire::{BLOCK, MAX_EXTENTS, MIB, check},
 };
 use fuser::*;
+use kura::router::{Hint, Medium, Policy, Write as Placement};
 use std::{
     collections::HashMap,
     ffi::OsStr,
@@ -14,7 +15,7 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tempfile::NamedTempFile;
 
@@ -44,7 +45,8 @@ pub fn run(pool: &str, dir: &str, opts: Options) -> io::Result<()> {
     let _writer = pool::lock(pool)?;
     migration::resume(pool)?;
     let active = Arc::new(Active::default());
-    let state = State::new(pool, active.clone(), opts.ingress)?;
+    let (promote, rx) = mpsc::sync_channel(1);
+    let state = State::new(pool, active.clone(), opts, promote)?;
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("kura".into()),
@@ -55,16 +57,19 @@ pub fn run(pool: &str, dir: &str, opts: Options) -> io::Result<()> {
         MountOption::NoAtime,
     ];
     let session = Session::new(Mount(Mutex::new(state)), dir, &config)?;
-    let (stop, rx) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
         if opts.interval > 0 {
             scope.spawn(move || {
                 let mut disks = Vec::new();
                 let mut sources = HashMap::new();
-                while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    rx.recv_timeout(Duration::from_secs(opts.interval))
-                {
-                    if let Err(e) = migration::cycle(pool, opts, &active, &mut disks, &mut sources)
+                loop {
+                    let hot = match rx.recv_timeout(Duration::from_secs(opts.interval)) {
+                        Ok(event) => Some(event),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if let Err(e) =
+                        migration::cycle(pool, opts, &active, &mut disks, &mut sources, hot)
                     {
                         eprintln!("migration: {e}");
                         disks.clear();
@@ -73,9 +78,7 @@ pub fn run(pool: &str, dir: &str, opts: Options) -> io::Result<()> {
                 }
             });
         }
-        let result = session.run();
-        drop(stop);
-        result
+        session.run()
     })
 }
 
@@ -115,35 +118,89 @@ struct Open {
     dirty: bool,
 }
 
+// A single mount-wide window. Random reads do not trigger extra I/O.
+// An immutable version, not just its logical name, owns any prefetched bytes.
+#[derive(Default)]
+struct ReadAhead {
+    version: Option<Record>,
+    next: u64,
+    start: u64,
+    bytes: Vec<u8>,
+}
+impl ReadAhead {
+    fn read(&mut self, link: &mut Link, r: &Record, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let same = self.version.as_ref() == Some(r);
+        let end = offset + buf.len() as u64;
+        if same && offset >= self.start && end <= self.start + self.bytes.len() as u64 {
+            let start = (offset - self.start) as usize;
+            buf.copy_from_slice(&self.bytes[start..start + buf.len()]);
+            self.next = end;
+            return Ok(());
+        }
+        let sequential = same && offset == self.next;
+        let want = if sequential {
+            (buf.len().max(self.bytes.len()) * 2).clamp(64 << 10, MIB as usize)
+        } else {
+            buf.len()
+        };
+        let want = (want as u64).min(r.size - offset) as usize;
+        // Never expose remnants of a failed or partial read.
+        self.version = None;
+        if want > buf.len() {
+            self.bytes
+                .reserve_exact(want.saturating_sub(self.bytes.len()));
+            self.bytes.resize(want, 0);
+            link.range(&r.key, offset, &mut self.bytes)?;
+            buf.copy_from_slice(&self.bytes[..buf.len()]);
+        } else {
+            self.bytes.clear();
+            link.range(&r.key, offset, buf)?;
+        }
+        self.version = Some(r.clone());
+        self.start = offset;
+        self.next = end;
+        Ok(())
+    }
+}
+
 struct State {
     pool: String,
     root: PathBuf,
     active: Arc<Active>,
     links: Vec<Link>,
-    ingress: u64,
+    opts: Options,
+    promote: mpsc::SyncSender<(String, Record)>,
+    // One candidate, regardless of the size of the catalog.
+    last_edit: Option<(Record, Instant, bool)>,
     next: u64,
     paths: HashMap<INodeNo, (String, u64)>,
     ids: HashMap<String, INodeNo>,
     open: HashMap<String, Open>,
+    ahead: ReadAhead,
 }
 
 impl State {
-    fn new(pool: &str, active: Arc<Active>, ingress: u64) -> io::Result<Self> {
-        let links: Vec<_> = targets(pool)?
-            .into_iter()
-            .filter_map(|t| t.shared().map_err(|e| eprintln!("node {}: {e}", t.id)).ok())
-            .collect();
+    fn new(
+        pool: &str,
+        active: Arc<Active>,
+        opts: Options,
+        promote: mpsc::SyncSender<(String, Record)>,
+    ) -> io::Result<Self> {
+        let links = available(&targets(pool)?, true);
         check(!links.is_empty(), "no storage nodes")?;
         Ok(Self {
             pool: pool.into(),
             root: Path::new(pool).join("files"),
             active,
             links,
-            ingress,
+            opts,
+            promote,
+            last_edit: None,
             next: 2,
             paths: HashMap::from([(INodeNo::ROOT, (String::new(), 1))]),
             ids: HashMap::from([(String::new(), INodeNo::ROOT)]),
             open: HashMap::new(),
+            ahead: ReadAhead::default(),
         })
     }
     fn path(&self, ino: INodeNo) -> io::Result<String> {
@@ -255,7 +312,8 @@ impl State {
             } else {
                 let r = record(&self.pool, name)?;
                 if !self.links.iter().any(|s| s.node.id == r.id) {
-                    return Err(err(libc::EHOSTDOWN));
+                    self.links
+                        .push(r.session(&self.pool).map_err(|_| err(libc::EHOSTDOWN))?);
                 }
                 touch(&self.pool, name);
                 Some(r)
@@ -361,8 +419,13 @@ impl State {
         } else if let Some(tmp) = &h.stage {
             tmp.as_file().read_exact_at(&mut buf, offset)?;
         } else {
-            let r = h.base.clone().unwrap();
-            self.link(r.id)?.range(&r.key, offset, &mut buf)?;
+            let r = h.base.as_ref().unwrap();
+            let link = self
+                .links
+                .iter_mut()
+                .find(|s| s.node.id == r.id)
+                .ok_or_else(|| err(libc::EHOSTDOWN))?;
+            self.ahead.read(link, r, offset, &mut buf)?;
         }
         Ok(buf)
     }
@@ -425,6 +488,34 @@ impl State {
             eprintln!("retained old version {} on {}: {e}", r.key, r.id);
         }
     }
+    // Repeated slow partial HDD updates are a signal that a cold file
+    // is in use again. Only consider moving it if a full SSD upload
+    // fits the configured limits and beats the observed patch time.
+    fn note_edit(&mut self, old: &Record, next: &Record, elapsed: Duration) {
+        let candidates: Vec<_> = self
+            .links
+            .iter()
+            .filter(|s| s.indexed && s.node.medium == Medium::Ssd)
+            .map(|s| s.node)
+            .collect();
+        let request = Placement {
+            bytes: next.size,
+            hint: Hint::Latency,
+            sync: true,
+        };
+        if Policy::default()
+            .choose(&candidates, 0, self.opts.ingress, request)
+            .is_none_or(|ssd| ssd.eta_us >= elapsed.as_micros())
+        {
+            self.last_edit = None;
+            return;
+        }
+        let repeated = self
+            .last_edit
+            .as_ref()
+            .is_some_and(|(r, when, _)| r == old && when.elapsed() < Duration::from_secs(300));
+        self.last_edit = Some((next.clone(), Instant::now(), repeated));
+    }
     fn commit(&mut self, name: &str) -> io::Result<()> {
         let h = self.open.get(name).ok_or_else(|| err(libc::EBADF))?;
         if !h.dirty {
@@ -435,6 +526,7 @@ impl State {
         let old = h.base.clone();
         let path = self.root.join(name);
         let key = migration::key()?;
+        let mut slow_patch = None;
         let (id, hash) = if let Some(r) = &old {
             check(record(&self.pool, name)? == *r, "stale edit")?;
             let dst = self
@@ -443,17 +535,28 @@ impl State {
                 .find(|s| s.node.id == r.id)
                 .ok_or_else(|| err(libc::EHOSTDOWN))?;
             let hash = if let Some(delta) = &h.delta {
-                dst.patch(r, &key, &file, delta.keep, &delta.ranges)?
+                let started = Instant::now();
+                let hash = dst.patch(r, &key, &file, delta.keep, &delta.ranges)?;
+                if dst.node.medium == Medium::Hdd
+                    && size >= MIB
+                    && size <= self.opts.promote
+                    && delta.keep == size
+                    && r.size == size
+                    && delta.ranges.iter().map(|x| x.end - x.start).sum::<u64>() <= BLOCK as u64
+                {
+                    slow_patch = Some(started.elapsed());
+                }
+                hash
             } else {
-                let (hash, ..) = dst.upload(&key, size, file, |_| Ok(()))?;
+                let (hash, ..) = dst.upload(&key, size, file, dst.write_kind(size), |_| Ok(()))?;
                 dst.checked(&key, &hash, false)?;
                 hash
             };
             (r.id, hash)
         } else {
             check(!path.try_exists()?, "new file conflict")?;
-            let dst = migration::pick(&mut self.links, size, self.ingress)?;
-            let (hash, ..) = dst.upload(&key, size, file, |_| Ok(()))?;
+            let dst = migration::pick(&mut self.links, size, self.opts.ingress)?;
+            let (hash, ..) = dst.upload(&key, size, file, dst.write_kind(size), |_| Ok(()))?;
             (dst.node.id, hash)
         };
         let next = Record {
@@ -464,10 +567,16 @@ impl State {
         };
         let m = file_times(self.open[name].stage.as_ref().unwrap().as_file())?;
         replace(Path::new(&self.pool), &path, &next.encode(), Some(m))?;
+        if let (Some(base), Some(elapsed)) = (&old, slow_patch) {
+            self.note_edit(base, &next, elapsed);
+        }
         let h = self.open.get_mut(name).unwrap();
         if h.delta.is_some() || size >= MIB {
             h.stage = None;
             h.delta = None;
+        }
+        if self.ahead.version.is_some() && self.ahead.version == h.base {
+            self.ahead = ReadAhead::default();
         }
         h.base = Some(next);
         h.dirty = false;
@@ -485,12 +594,15 @@ impl State {
             return;
         }
         let h = self.open.remove(name).unwrap();
+        if self.ahead.version.is_some() && self.ahead.version == h.base {
+            self.ahead = ReadAhead::default();
+        }
         if h.dirty
             && let Some(file) = h.stage
         {
             let path = file.into_temp_path().keep();
             eprintln!("uncommitted local edit {name}: {path:?}");
-            if let (Ok(path), Some(delta), Some(r)) = (path, h.delta, h.base) {
+            if let (Ok(path), Some(delta), Some(r)) = (path, h.delta, h.base.as_ref()) {
                 use std::io::Write;
                 let save = || -> io::Result<()> {
                     use std::os::unix::fs::OpenOptionsExt;
@@ -511,6 +623,13 @@ impl State {
             }
         }
         self.active.lock().unwrap().remove(name);
+        if !h.dirty
+            && let Some((r, _, true)) = &self.last_edit
+            && Some(r) == h.base.as_ref()
+        {
+            let _ = self.promote.try_send((name.into(), r.clone()));
+            self.last_edit = None;
+        }
         if let Some(&ino) = self.ids.get(name) {
             self.forget(ino, 0);
         }

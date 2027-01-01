@@ -17,6 +17,7 @@ jobs:
       matrix:
         include:
           - { runner: ubuntu-24.04, package: linux-x64 }
+          - { runner: ubuntu-24.04-arm, package: linux-arm64 }
           - { runner: windows-2022, package: windows-x64 }
           - { runner: macos-15, package: macos-arm64 }
           - { runner: macos-15-intel, package: macos-x64 }
@@ -46,6 +47,7 @@ jobs:
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
           python tests/fetch.py build
+          python tests/pipeline.py target/release/kura
           python tests/migration_crash.py target/release/kura
           c++ -std=c++17 -O2 tests/touch_coords.cpp -o "$RUNNER_TEMP/touch-coords"
           "$RUNNER_TEMP/touch-coords"

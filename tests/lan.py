@@ -70,13 +70,13 @@ def query(proc, op):
 
 
 @contextmanager
-def node(host, parent):
+def node(host, parent, build=Path("target")):
     if not host or host.startswith("-") or not all(c.isalnum() or c in "._-" for c in host):
         raise ValueError("use an SSH config alias")
     ssh = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5", host]
     arch = sp.check_output(ssh + ["uname -m"], timeout=15, text=True).strip()
     assert arch in {"x86_64", "aarch64"}
-    binary = Path(f"target/{arch}-unknown-linux-musl/release/kura").read_bytes()
+    binary = (build / f"{arch}-unknown-linux-musl/release/kura").read_bytes()
     with sp.Popen(ssh + [shlex.join(["python3", "-c", REMOTE, parent, str(len(binary))])],
                   stdin=sp.PIPE, stdout=sp.PIPE) as p:
         try:
@@ -127,7 +127,7 @@ def patch_check(config, key, source):
     output = source[:off] + data + source[off+len(data):]
     new_digest = hashlib.sha256(output).hexdigest()
     with sp.Popen(args, stdin=sp.PIPE, stdout=sp.PIPE) as p:
-        assert p.stdout.readline().startswith(f"KURA3 {vid} ".encode())
+        assert p.stdout.readline().startswith(f"KURA4 {vid} ".encode())
         start = time.monotonic()
         command = f"PATCH {len(source)} {len(source)} {len(source)} 1 {512*MIB} {old_digest} new-version {key}"
         assert query(p, command) == "READY"
@@ -143,12 +143,57 @@ def patch_check(config, key, source):
         print("verified original digest and complete patched file")
 
 
+def compare_batches(args, current):
+    # Same old workers for both coordinators. Alternate the order and
+    # start each batch with a fresh catalog and the same seed speeds.
+    previous = args.compare_build.resolve()
+    with ExitStack() as resources:
+        root = Path(resources.enter_context(tempfile.TemporaryDirectory()))
+        config = []
+        for host, parent, medium in [(args.ssd, args.ssd_parent, "ssd"),
+                                     (args.hdd, args.hdd_parent, "hdd")]:
+            _, remote, vid = resources.enter_context(node(host, parent, previous))
+            config.append(f"{vid} {medium} 95 512 256 {host} {remote}/kura {remote}/vol\n")
+        builds = {"previous": previous / "release/kura", "current": current}
+        data = os.urandom(32 * MIB + 17)
+        payloads = [data[:4096], data, data[::-1]] + [data[:4096]] * 4
+        times = {label: [] for label in builds}
+        for i in range(3):
+            for label in (list(builds) if i % 2 == 0 else list(reversed(builds))):
+                pool = root / f"{label}-{i}"
+                pool.mkdir()
+                (pool / "nodes").write_text("".join(config))
+                names = [f"{label}-{i}-{j}" for j in range(len(payloads))]
+                for name, payload in zip(names, payloads):
+                    (pool / name).write_bytes(payload)
+                t = time.monotonic()
+                sp.check_output([builds[label], "put", pool, "90", *names], cwd=pool, timeout=90)
+                elapsed = time.monotonic() - t
+                locations = [(pool / "files" / n).read_text().split()[0] for n in names]
+                assert set(locations) == {row.split()[0] for row in config}
+                times[label].append(elapsed)
+                print("batch", i, label, "seconds", round(elapsed, 3),
+                      "SSD file count", locations.count(config[0].split()[0]), flush=True)
+                pairs = [v for n in names for v in [n, n + "-out"]]
+                sp.check_output([builds[label], "get", pool, *pairs], cwd=pool, timeout=90)
+                for n, payload in zip(names, payloads):
+                    assert (pool / (n + "-out")).read_bytes() == payload
+                    (pool / n).unlink()
+                    (pool / (n + "-out")).unlink()
+        for label, samples in times.items():
+            print(label, "mixed MiB/s median",
+                  round(sum(map(len, payloads)) / MIB / statistics.median(samples), 2))
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__)
     for name in ["ssd", "ssd_parent", "hdd", "hdd_parent"]:
         a.add_argument(name)
+    a.add_argument("--compare-build", type=Path, help="KURA3 target directory for a paired batch test")
     args = a.parse_args()
     kura = Path("target/release/kura").resolve()
+    if args.compare_build:
+        return compare_batches(args, kura)
     with ExitStack() as resources:
         root = Path(resources.enter_context(tempfile.TemporaryDirectory()))
         pool = root / "catalog"

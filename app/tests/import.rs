@@ -196,7 +196,7 @@ fn incomplete_and_uncommitted_streams_are_discarded() {
             .unwrap();
         let mut input = child.stdin.take().unwrap();
         let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
-        assert!(replies.next().unwrap().unwrap().starts_with("KURA3 "));
+        assert!(replies.next().unwrap().unwrap().starts_with("KURA4 "));
         write!(input, "PUT 4 0 item\n{payload}").unwrap();
         assert_eq!(replies.next().unwrap().unwrap(), "READY");
         drop(input);
@@ -269,7 +269,12 @@ fn learned_throughput_is_used_after_exit_and_stale_data_is_ignored() {
             .unwrap()
             .contains(&format!("Bps={} ", fields[3]))
     );
-    for bad in [String::from("bad record"), format!("1 {initial} 1 5 10 20")] {
+    assert_eq!(fields[6], "local");
+    for bad in [
+        String::from("bad record"),
+        format!("1 {initial} 1 5 10 20"),
+        saved.replace("local", "tls"),
+    ] {
         p.write(&stats, bad);
         assert!(
             success(p.cmd(&["status", "."]))
@@ -383,7 +388,7 @@ fn broken_file_does_not_desynchronize_the_volume_stream() {
     drop(input);
     let output = success(worker.wait_with_output().unwrap());
     let (hello, rest) = output.split_once('\n').unwrap();
-    assert!(hello.starts_with("KURA3 "));
+    assert!(hello.starts_with("KURA4 "));
     assert_eq!(rest, "ERROR\nERROR\nDATA\nabcDATA 3\nabc");
 }
 
@@ -429,7 +434,7 @@ fn patch_requires_intact_base_and_explicit_commit() {
             .unwrap();
         let mut pipe = worker.stdin.take().unwrap();
         let mut reader = BufReader::new(worker.stdout.take().unwrap()).lines();
-        assert!(reader.next().unwrap().unwrap().starts_with("KURA3 "));
+        assert!(reader.next().unwrap().unwrap().starts_with("KURA4 "));
         writeln!(pipe, "PATCH 6 3 9 1 0 {hash} version original").unwrap();
         let status = reader.next().unwrap().unwrap();
         if status == "READY" {

@@ -1,6 +1,8 @@
-//! One executable for user commands, the mount, and SSH stdio workers.
+//! One executable for user commands, the mount, and local, SSH or TLS volumes.
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod checksum;
 mod fetch;
 #[cfg(unix)]
 mod migration;
@@ -12,6 +14,8 @@ mod pool;
 mod probe;
 #[cfg(unix)]
 mod session;
+#[cfg(unix)]
+mod tls;
 #[cfg(unix)]
 mod wire;
 #[cfg(unix)]
@@ -26,10 +30,10 @@ fn help() {
     );
     #[cfg(unix)]
     println!(
-        "  kura init NEW_VOLUME\n  kura status|list POOL\n  kura put POOL INGRESS_MiB_s FILE...\n  kura get POOL NAME NEW_DEST [NAME NEW_DEST ...]\n  kura recover POOL NAME\n  kura migrate POOL [options]"
+        "  kura init NEW_VOLUME\n  kura identity NEW_DIR\n  kura listen VOLUME IP:PORT IDENTITY CLIENT_CERT\n  kura status|list POOL\n  kura put POOL INGRESS_MiB_s FILE...\n  kura get POOL NAME NEW_DEST [NAME NEW_DEST ...]\n  kura recover POOL NAME\n  kura migrate POOL [options]"
     );
     #[cfg(target_os = "linux")]
-    println!("  kura mount POOL DIRECTORY [options]");
+    println!("  kura mount POOL DIRECTORY [options] [--promote-mib=N]");
     #[cfg(unix)]
     println!("  --cold-secs=N --min-mib=N --interval-secs=N --ingress-mib=N");
 }
@@ -57,6 +61,10 @@ fn main() -> io::Result<()> {
                 })
                 .collect::<io::Result<_>>()?;
             match args.as_slice() {
+                [op, dir] if op == "identity" => tls::identity(dir),
+                [op, dir, addr, identity, peer] if op == "listen" => {
+                    tls::listen(dir, addr, identity, peer)
+                }
                 [op, root] if op == "init" => worker::init(root),
                 [op, root, id] if op == "serve" || op == "serve-shared" => {
                     worker::serve(root, id, op == "serve-shared")

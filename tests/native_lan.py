@@ -1,0 +1,260 @@
+"""Test a temporary mutually authenticated endpoint over a real LAN.
+
+Example: python3 tests/native_lan.py fast-node /test slow-node /test
+Uses SSH to provision scratch directories. No system services or shared keys.
+The second host listens on the address of its SSH connection for this test.
+"""
+import argparse
+import hashlib
+import ipaddress
+import os
+from pathlib import Path
+import shlex
+import statistics
+import subprocess as sp
+import tempfile
+import time
+from contextlib import contextmanager
+from lan import MIB, node, query
+
+SSH = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5"]
+
+
+def remote(host, root, script, *args, timeout=120):
+    return sp.check_output(SSH + [host, shlex.join(["python3", "-c", script, root, *args])],
+                           text=True, timeout=timeout).strip()
+
+
+SERVER = r"""
+from pathlib import Path
+import os, subprocess as sp, sys
+root = Path(sys.argv[1])
+kura = root/'kura'
+identity = root/'node-id'
+if not identity.exists():
+    sp.check_output([kura, "identity", identity])
+peer = root/'trusted-client.der'
+peer.write_bytes(bytes.fromhex(sys.stdin.readline().strip()))
+ip = os.environ["SSH_CONNECTION"].split()[2]
+addr = ("[" + ip + "]" if ":" in ip else ip) + ":0"
+proc = sp.Popen([kura,"listen",root/'vol',addr,identity,peer],stdout=sp.PIPE,text=True)
+try:
+    banner = proc.stdout.readline().strip()
+    assert banner.startswith("LISTEN "), banner
+    print(banner, (identity/'cert.der').read_bytes().hex(), flush=True)
+    sys.stdin.readline()
+    stats=Path(f"/proc/{proc.pid}/status").read_text().splitlines()
+    print("listener", *[line for line in stats if line.startswith(("VmRSS:","VmHWM:"))],flush=True)
+finally:
+    proc.terminate()
+    proc.wait(timeout=15)
+    print("listener closed",flush=True)
+"""
+
+
+@contextmanager
+def listening(host, root, vol, client_cert):
+    cmd = SSH + [host, shlex.join(["python3", "-c", SERVER, root])]
+    with sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE, text=True) as p:
+        try:
+            p.stdin.write(client_cert + "\n")
+            p.stdin.flush()
+            hello = p.stdout.readline().split()
+            assert len(hello) == 4 and hello[0] == "LISTEN" and hello[2] == vol, hello
+            yield hello[1], hello[3]
+        finally:
+            p.stdin.close()
+            assert p.wait(timeout=20) == 0, "listener failed to stop"
+            print(p.stdout.read().strip())
+
+
+def compare(host, root, vol):
+    kura = Path("target/release/kura").resolve()
+    with tempfile.TemporaryDirectory() as scratch:
+        d = Path(scratch)
+        identity = d / "identity"
+        sp.check_output([kura, "identity", identity])
+        crt = (identity / "cert.der").read_bytes().hex()
+        with listening(host, root, vol, crt) as (addr, server_cert):
+            peer = d / "server.der"
+            peer.write_bytes(bytes.fromhex(server_cert))
+            rows = {
+                "ssh": f"{host} {root}/kura {root}/vol",
+                "tls": f"tls://{addr} {identity} {peer}",
+            }
+            for tag, endpoint in rows.items():
+                pool = d / tag
+                pool.mkdir()
+                (pool / 'nodes').write_text(f"{vol} hdd 90 512 256 {endpoint}\n")
+
+            def run(tag, op, *args):
+                start = time.monotonic()
+                out = sp.check_output([kura, op, d/tag, *args], cwd=d, text=True, timeout=90)
+                elapsed = time.monotonic() - start
+                return elapsed, out
+
+            for tag in rows:
+                print(tag, run(tag, "status")[1].strip())
+            for length in [4096, 32*MIB+17]:
+                data = os.urandom(length)
+                digest = hashlib.sha256(data).hexdigest()
+                times = {tag: [] for tag in rows}
+                for i in range(3):
+                    for tag in (list(rows) if i % 2 == 0 else list(reversed(rows))):
+                        name = f"{tag}-{length}-{i}"
+                        (d/name).write_bytes(data)
+                        put, details = run(tag, "put", "90", name)
+                        fields = dict(part.split("=", 1) for part in details.split()[1:])
+                        assert fields["sha256"] == digest and fields["id"] == vol
+                        get, _ = run(tag, "get", name, "result")
+                        assert (d/"result").read_bytes() == data
+                        (d/"result").unlink()
+                        (d/name).unlink()
+                        times[tag].append([put, get, int(fields["transfer_us"])/1e6,
+                                           int(fields["sync_us"])/1e6])
+                for tag, samples in times.items():
+                    values = [round(statistics.median(column)*1000, 2) for column in zip(*samples)]
+                    print(tag, length, "ms median put/get/transfer/sync", values, flush=True)
+                    print("  seconds per round", samples)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("fast", "fast_parent", "slow", "slow_parent"):
+        parser.add_argument(name)
+    parser.add_argument("--only", choices=("compare", "mount"))
+    a = parser.parse_args()
+    with node(a.slow, a.slow_parent) as (worker, remote_dir, vol):
+        ip = remote(a.slow, remote_dir, "import os;print(os.environ['SSH_CONNECTION'].split()[2])")
+        assert ipaddress.ip_address(ip).is_private, "use a private LAN address"
+        if a.only != "mount":
+            compare(a.slow, remote_dir, vol)
+        if a.only != "compare":
+            prior = set(query(worker, "FILES").split())
+            with node(a.fast, a.fast_parent) as (_, d, fast_id):
+                key = remote(a.fast, d, CREATE, timeout=15)
+                with listening(a.slow, remote_dir, vol, key) as (addr, peer):
+                    print(remote(a.fast, d, MOUNT, fast_id, vol, addr, peer))
+            assert set(query(worker, "FILES").split()) == prior, "retained old HDD version"
+            print("one final version, no HDD leftovers")
+
+CREATE = r"""
+from pathlib import Path
+import subprocess as sp, sys
+d=Path(sys.argv[1])
+sp.check_output([d/'kura','identity',d/'client'])
+print((d/'client/cert.der').read_bytes().hex())
+"""
+
+MOUNT = r"""
+from pathlib import Path
+import hashlib, os, subprocess as sp, sys, time
+root = Path(sys.argv[1])
+s,h,addr,peer=sys.argv[2:]
+kura=root/"kura"
+catalog=root/"catalog"
+mount=root/"mnt"
+catalog.mkdir()
+mount.mkdir()
+(root/'peer.der').write_bytes(bytes.fromhex(peer))
+(catalog/'nodes').write_text(f"{s} ssd 250 512 512 - - {root}/vol\n{h} hdd 10 512 512 tls://{addr} {root}/client {root}/peer.der\n")
+def run(cmd,*args):
+    return sp.check_output([kura,cmd,catalog,*args],text=True,timeout=30).strip()
+print(run("status"))
+p=sp.Popen([kura,"mount",catalog,mount,"--cold-secs=0","--min-mib=4","--interval-secs=1"])
+def wait(check):
+    for _ in range(300):
+        assert p.poll() is None
+        if check(): return
+        time.sleep(.1)
+    raise TimeoutError("volume condition timed out")
+try:
+    wait(mount.is_mount)
+    data=bytearray(os.urandom(16*1024*1024+31))
+    path=mount/"large"
+    def entry():
+        return (catalog/"files"/"large").read_text().split()
+    with path.open("w+b",buffering=0) as f:
+        f.write(data)
+        os.fsync(f.fileno())
+        assert entry()[0]==s and entry()[2].startswith("b3:")
+        source=entry()[3]
+        time.sleep(2.1)
+        assert entry()[0]==s
+    wait(lambda:entry()[0]==h and not (catalog/"moving").exists())
+    assert not (root/'vol'/source).exists()
+    rates=[]
+    for _ in range(3):
+        t=time.monotonic()
+        assert path.read_bytes()==data
+        rates.append(round(16/(time.monotonic()-t),2))
+    print("native remote read MiB/s",rates)
+    with path.open("rb", buffering=0) as f:
+        for start in [0,4096,8192,13245,7*1024*1024,16384,len(data)-100,33]:
+            f.seek(start)
+            assert f.read(4096)==data[start:start+4096]
+    edits=[]
+    for i in range(3):
+        off=300000*i+632
+        sample=os.urandom(4096)
+        data[off:off+4096]=sample
+        start=time.monotonic()
+        with path.open("r+b",buffering=0) as f:
+            f.seek(off)
+            f.write(sample)
+            os.fsync(f.fileno())
+        edits.append(round(time.monotonic()-start,3))
+        assert entry()[0]==h and path.read_bytes()==data
+    print("HDD 4KiB fsync seconds",edits)
+finally:
+    if mount.is_mount():
+        sp.run(["fusermount3","-u",mount],check=True,timeout=10)
+    if p.wait(timeout=30)!=0: raise RuntimeError("mount failed")
+run("get","large",root/"restored")
+assert (root/"restored").read_bytes()==data
+print("native FUSE SSD-to-HDD background move and edited export verified")
+p=sp.Popen([kura,"mount",catalog,mount,"--promote-mib=32","--cold-secs=600","--interval-secs=60"])
+try:
+    wait(mount.is_mount)
+    def patch(f,i):
+        off=700000*i+4321
+        sample=os.urandom(4096)
+        data[off:off+4096]=sample
+        f.seek(off)
+        f.write(sample)
+        os.fsync(f.fileno())
+    with path.open("r+b",buffering=0) as f:
+        patch(f,1)
+    assert entry()[0]==h
+    with path.open("r+b",buffering=0) as f:
+        patch(f,2)
+        time.sleep(.25)
+        assert entry()[0]==h and not (catalog/"moving").exists()
+        f.seek(0)
+        assert f.read()==data
+    t=time.monotonic()
+    wait(lambda:entry()[0]==s and not (catalog/"moving").exists())
+    print("HDD to SSD promotion seconds",round(time.monotonic()-t,3))
+    assert path.read_bytes()==data
+    times=[]
+    for i in range(3,8):
+        t=time.monotonic()
+        with path.open("r+b",buffering=0) as f:
+            patch(f,i)
+        times.append(round((time.monotonic()-t)*1000,2))
+        assert entry()[0]==s and path.read_bytes()==data
+    print("promoted SSD 4KiB fsync ms",times)
+    stats=Path(f"/proc/{p.pid}/status").read_text().splitlines()
+    print("mount", *[line for line in stats if line.startswith(("VmRSS:","VmHWM:"))],flush=True)
+finally:
+    if mount.is_mount():
+        sp.run(["fusermount3","-u",mount],check=True,timeout=10)
+    if p.wait(timeout=30)!=0: raise RuntimeError("mount failed")
+run("get","large",root/"edited")
+assert (root/"edited").read_bytes()==data
+assert sorted(x.name for x in (root/"vol").iterdir())==sorted([".kura-id",entry()[3]])
+print("promotion, active-file guard and final export verified")
+"""
+
+if __name__ == "__main__":
+    main()

@@ -1,6 +1,6 @@
 # Kura
 
-每个平台和架构只需一份 `kura`。同一份 Linux 程序可以管理目录、挂载文件系统、提供存储、迁移文件，也能访问 CYD 和测试本地介质。路由和存储池随程序编译，存储端通过 SSH 按需启动。macOS 支持除 FUSE 挂载外的上述功能，Windows 支持 `fetch`、`object` 和 `probe`。CYD 板上的固件单独构建。
+每个平台和架构只需一份 `kura`。同一份 Linux 程序可以管理目录、挂载文件系统、提供存储、迁移文件，也能访问 CYD 和测试本地介质。路由和存储池随程序编译。远端可以通过 SSH 按需启动，也可以用 `kura listen` 建立[双向认证的内网连接](docs/pool.md#原生内网连接)。macOS 支持除 FUSE 挂载外的上述功能，Windows 支持 `fetch`、`object` 和 `probe`。CYD 板上的固件单独构建。
 
 ```sh
 cargo build --locked --release -p kura
@@ -9,7 +9,7 @@ target/release/kura --help
 
 ## 局域网文件系统预览
 
-按[使用指南](docs/pool.md)创建独立卷和目录索引。Linux 上执行 `kura mount POOL DIRECTORY`，在同一挂载进程内进行选址、性能学习和后台迁移。已有大文件支持增量改写。用 `kura put POOL 90 FILE...` 批量导入，或用 `kura get POOL A ./a B ./b` 复用卷连接提取多个文件。每个文件长期只保留一份，试用时请保留原件。
+按[使用指南](docs/pool.md)创建独立卷和目录索引。Linux 上执行 `kura mount POOL DIRECTORY`，在同一挂载进程内进行选址、性能学习和后台迁移。已有大文件支持增量改写。冷文件可迁到 HDD，追加 `--promote-mib=256` 可让反复改写较慢、大小不超过 256 MiB 的文件回到 SSD。用 `kura put POOL 90 FILE...` 批量导入，或用 `kura get POOL A ./a B ./b` 复用卷连接提取多个文件。每个文件长期只保留一份，试用时请保留原件。
 
 [路由策略](docs/lan-routing.md) 根据路径吞吐、排队、同步延迟与写入预算选址。运行 `cargo run --locked --release -p kura --example placement` 回放模拟负载。
 
