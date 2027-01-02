@@ -147,8 +147,22 @@ pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
 // Open independent nodes concurrently, keeping the configuration order
 // and limiting the number of concurrent handshakes on small machines.
 pub fn dial(nodes: &[Target], shared: bool) -> Vec<(u64, io::Result<Session>)> {
+    dial_with(nodes, |t| if shared { t.shared() } else { t.connect() })
+}
+
+// A stalled TLS replica must not hold a catalog sync for the full data
+// transfer timeout. The limit applies per socket operation.
+pub fn dial_metadata(nodes: &[Target]) -> Vec<(u64, io::Result<Session>)> {
+    dial_with(nodes, |t| {
+        t.start("serve-shared", Some(Duration::from_secs(5)))
+    })
+}
+
+fn dial_with(
+    nodes: &[Target],
+    open: impl Fn(&Target) -> io::Result<Session> + Sync,
+) -> Vec<(u64, io::Result<Session>)> {
     let mut out = Vec::with_capacity(nodes.len());
-    let open = |t: &Target| if shared { t.shared() } else { t.connect() };
     for chunk in nodes.chunks(4) {
         if let [one] = chunk {
             out.push((one.id, open(one)));
@@ -196,6 +210,9 @@ pub struct Session {
     pub migration: bool,
     pub indexed: bool,
     pub pack: bool,
+    // Set before the first commit decision of a CLI group. A lost
+    // acknowledgement can never trigger a retry on a different volume.
+    pub commit_started: bool,
     #[cfg(target_os = "linux")]
     pub patch_supported: bool,
 }
@@ -334,6 +351,7 @@ impl Target {
             migration: false,
             indexed: false,
             pack: false,
+            commit_started: false,
             #[cfg(target_os = "linux")]
             patch_supported: false,
             refreshed: Instant::now(),
@@ -644,6 +662,7 @@ impl Session {
             return Err(io::Error::other("upload checksum mismatch"));
         }
         let transfer = elapsed_us(payload);
+        self.commit_started = true;
         before_commit(&hash)?;
         let sync_start = Instant::now();
         send(self.channel.get_mut(), "COMMIT")?;

@@ -31,8 +31,8 @@ with subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errors) as child:
             break
         child.stdin.write(command)
         child.stdin.flush()  # worker must reply READY before the payload can arrive
-        if op in ("PUT", "HPUT", "BPUT", "BHPUT"):
-            left = int(command.split()[1])
+        if op in ("PUT", "HPUT", "BPUT", "BHPUT", "SNAPSHOT"):
+            left = int(command.split()[3 if op == "SNAPSHOT" else 1])
             while left:
                 block = src.read(min(left, 65536))
                 assert block
@@ -53,7 +53,7 @@ def wait_for(check):
     raise TimeoutError("test worker did not reach expected protocol boundary")
 
 
-def exercise(kura, op):
+def exercise(kura, op, protected):
     with tempfile.TemporaryDirectory(prefix="kura-interrupt-") as scratch:
         base = Path(scratch)
         catalog = base / "catalog"
@@ -70,6 +70,9 @@ def exercise(kura, op):
         src = base / "payload"
         src.write_bytes(data)
         run("put", catalog, "90", src)
+        if protected:
+            config.write_text(f"{s} ssd 100 0 - - - {flash}\n{h} hdd 80 0 - - - {disk}\n")
+            run("protect", catalog)
         proxy = base / "ssh"
         proxy.write_text(PROXY)
         proxy.chmod(0o700)
@@ -87,19 +90,26 @@ def exercise(kura, op):
                 proc.wait(timeout=5)
         wait_for(lambda: all((base / f"{i}.done").exists() for i in [s, h]))
         config.write_text(f"{s} ssd 100 0 - - - {flash}\n{h} hdd 80 0 - - - {disk}\n")
+        if protected:
+            # Recover exclusively from the replicated metadata, including
+            # the move that was in flight when the writer was terminated.
+            catalog = base / "rebuilt"
+            run("restore", catalog, config)
+            assert (catalog / "moving").is_file()
         expected = h if op == "RETIRE" else s
         assert run("list", catalog).split()[0] == expected
         run("migrate", catalog)  # recovery only, test file below default size
         assert not (catalog / "moving").exists()
         run("get", catalog, src.name, base / "restored")
         assert (base / "restored").read_bytes() == data
-        files = [f for d in (flash, disk) for f in d.iterdir() if f.name != ".kura-id"]
+        files = [f for d in (flash, disk) for f in d.iterdir() if f.name not in (".kura-id", ".kura-catalog")]
         assert len(files) == 1
         assert files[0].parent == (disk if expected == h else flash)
         assert hashlib.sha256(files[0].read_bytes()).digest() == hashlib.sha256(data).digest()
-        print(f"SIGKILL before {op}: one verified copy on {files[0].parent.name}")
+        print(f"SIGKILL before {op} ({protected=}): one verified copy on {files[0].parent.name}")
 
 
 if __name__ == "__main__":
     for step in ("COMMIT", "CHECK", "RETIRE"):
-        exercise(Path(sys.argv[1]).resolve(), step)
+        for protected in (False, True):
+            exercise(Path(sys.argv[1]).resolve(), step, protected)

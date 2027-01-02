@@ -143,13 +143,13 @@ fn forget_journal(root: &Path) -> io::Result<()> {
 
 // If a crash straddles the atomic receipt change, the receipt decides which
 // copy to keep. Verify the survivor before discarding any other data.
-pub fn resume(pool: &str) -> io::Result<()> {
-    let root = Path::new(pool);
+pub fn journal(root: &Path) -> io::Result<Option<(String, Record, Record)>> {
     let journal = root.join("moving");
-    if !journal.try_exists()? {
-        return Ok(());
-    }
-    let text = fs::read_to_string(journal)?;
+    let text = match fs::read_to_string(journal) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let mut lines = text.lines();
     let name = lines.next().unwrap_or("");
     logical(name)?;
@@ -159,7 +159,16 @@ pub fn resume(pool: &str) -> io::Result<()> {
         a.id != b.id && a.hash == b.hash && a.size == b.size,
         "invalid move journal",
     )?;
-    let current = record(pool, name)?;
+    check(lines.next().is_none(), "invalid move journal")?;
+    Ok(Some((name.to_owned(), a, b)))
+}
+
+pub fn resume(pool: &str, mirror: &crate::catalog::Mirror) -> io::Result<()> {
+    let root = Path::new(pool);
+    let Some((name, a, b)) = journal(root)? else {
+        return Ok(());
+    };
+    let current = record(pool, &name)?;
     let stale = if current == a {
         b
     } else {
@@ -169,19 +178,23 @@ pub fn resume(pool: &str) -> io::Result<()> {
     current
         .session(pool)?
         .checked(&current.key, &current.hash, false)?;
+    mirror.checkpoint(pool)?;
     stale
         .session(pool)?
         .checked(&stale.key, &stale.hash, true)?;
-    forget_journal(root)
+    forget_journal(root)?;
+    mirror.checkpoint(pool)
 }
 
 pub fn once(pool: &str, opts: Options) -> io::Result<()> {
     check(opts.promote == 0, "promotion requires a live mount")?;
     let _lock = lock(pool)?;
-    resume(pool)?;
+    let mirror = crate::catalog::Mirror::open(pool)?;
+    resume(pool, &mirror)?;
     let mut disks = Vec::new();
     cycle(
         pool,
+        &mirror,
         opts,
         &Active::default(),
         &mut disks,
@@ -192,6 +205,7 @@ pub fn once(pool: &str, opts: Options) -> io::Result<()> {
 
 pub fn cycle(
     pool: &str,
+    mirror: &crate::catalog::Mirror,
     opts: Options,
     active: &Active,
     disks: &mut Vec<Session>,
@@ -268,12 +282,19 @@ pub fn cycle(
         check(hash == old.hash, "migration checksum mismatch")?;
         // The destination has not published anything yet. Persist both names
         // before allowing the worker to commit, including across a lost ACK.
+        let busy = active.lock().unwrap();
+        check(
+            !busy.contains(&name) && record(pool, &name)? == old,
+            "migration source changed",
+        )?;
         replace(
             root,
             &root.join("moving"),
             &format!("{name}\n{}\n{}", old.encode(), new.encode()),
             None,
-        )
+        )?;
+        drop(busy);
+        mirror.checkpoint(pool)
     })?;
     dst.checked(&new.key, &old.hash, false)?;
     let path = files.join(&name);
@@ -285,7 +306,8 @@ pub fn cycle(
         {
             drop(busy);
             dst.checked(&new.key, &new.hash, true)?;
-            return forget_journal(root);
+            forget_journal(root)?;
+            return mirror.checkpoint(pool);
         }
         let meta = fs::metadata(&path)?;
         let times = fs::FileTimes::new()
@@ -293,8 +315,10 @@ pub fn cycle(
             .set_accessed(meta.accessed()?);
         replace(root, &path, &new.encode(), Some(times))?;
     }
+    mirror.checkpoint(pool)?;
     src.checked(&old.key, &old.hash, true)?;
     forget_journal(root)?;
+    mirror.checkpoint(pool)?;
     eprintln!("moved {name} {} -> {} ({} bytes)", old.id, new.id, old.size);
     Ok(())
 }

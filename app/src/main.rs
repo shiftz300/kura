@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]
+mod catalog;
+#[cfg(unix)]
 mod checksum;
 mod fetch;
 #[cfg(unix)]
@@ -30,7 +32,7 @@ fn help() {
     );
     #[cfg(unix)]
     println!(
-        "  kura init NEW_VOLUME\n  kura identity NEW_DIR\n  kura listen VOLUME IP:PORT IDENTITY CLIENT_CERT\n  kura status|list POOL\n  kura put [--blake3] POOL RATE FILE...  (e.g. 90MB/s)\n  kura get POOL NAME NEW_DEST [NAME NEW_DEST ...]\n  kura recover POOL NAME\n  kura migrate POOL [options]"
+        "  kura init NEW_VOLUME\n  kura identity NEW_DIR\n  kura listen VOLUME IP:PORT IDENTITY CLIENT_CERT\n  kura status|list|audit POOL\n  kura protect POOL [--degraded]\n  kura restore NEW_POOL NODES_FILE\n  kura restore NEW_POOL --local VOLUME...\n  kura put [--blake3] POOL RATE FILE...  (e.g. 90MB/s)\n  kura get POOL NAME NEW_DEST [NAME NEW_DEST ...]\n  kura recover POOL NAME\n  kura migrate POOL [options]"
     );
     #[cfg(target_os = "linux")]
     println!("  kura mount POOL DIRECTORY [options] [--promote-mib=N]");
@@ -80,6 +82,12 @@ fn main() -> io::Result<()> {
                 [op, p, dir, rest @ ..] if op == "mount" => {
                     mount::run(p, dir, migration::Options::parse(rest)?)
                 }
+                [op, p] if op == "protect" => catalog::protect(p, false),
+                [op, p, flag] if op == "protect" && flag == "--degraded" => {
+                    catalog::protect(p, true)
+                }
+                [op, p] if op == "audit" => catalog::audit(p),
+                [op, p, sources @ ..] if op == "restore" => catalog::restore(p, sources),
                 [op, p] if op == "list" => pool::list(p),
                 [op, p] if op == "status" => pool::status(p),
                 [op, flag, p, rate, files @ ..]

@@ -43,10 +43,22 @@ pub fn run(pool: &str, dir: &str, opts: Options) -> io::Result<()> {
     )?;
     let pool = pool.to_str().ok_or_else(|| err(libc::EINVAL))?;
     let _writer = pool::lock(pool)?;
-    migration::resume(pool)?;
+    let mirror = Arc::new(crate::catalog::Mirror::open(pool)?);
+    // A missing migration endpoint must not prevent mounting other files.
+    // Keep both physical versions untouched until explicit recovery.
+    let mut can_move = true;
+    if let Err(e) = migration::resume(pool, &mirror) {
+        let Some((name, a, b)) = migration::journal(Path::new(pool))? else {
+            return Err(e);
+        };
+        let current = record(pool, &name)?;
+        check(current == a || current == b, "move journal conflict")?;
+        eprintln!("degraded mount: deferring move of {name}: {e}");
+        can_move = false;
+    }
     let active = Arc::new(Active::default());
     let (promote, rx) = mpsc::sync_channel(1);
-    let state = State::new(pool, active.clone(), opts, promote)?;
+    let state = State::new(pool, mirror.clone(), active.clone(), opts, promote)?;
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("kura".into()),
@@ -58,7 +70,7 @@ pub fn run(pool: &str, dir: &str, opts: Options) -> io::Result<()> {
     ];
     let session = Session::new(Mount(Mutex::new(state)), dir, &config)?;
     std::thread::scope(|scope| {
-        if opts.interval > 0 {
+        if opts.interval > 0 && can_move {
             scope.spawn(move || {
                 let mut disks = Vec::new();
                 let mut sources = HashMap::new();
@@ -68,9 +80,15 @@ pub fn run(pool: &str, dir: &str, opts: Options) -> io::Result<()> {
                         Err(mpsc::RecvTimeoutError::Timeout) => None,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
-                    if let Err(e) =
-                        migration::cycle(pool, opts, &active, &mut disks, &mut sources, hot)
-                    {
+                    if let Err(e) = migration::cycle(
+                        pool,
+                        &mirror,
+                        opts,
+                        &active,
+                        &mut disks,
+                        &mut sources,
+                        hot,
+                    ) {
                         eprintln!("migration: {e}");
                         disks.clear();
                         sources.clear();
@@ -116,6 +134,7 @@ struct Open {
     stage: Option<NamedTempFile>,
     delta: Option<Delta>,
     dirty: bool,
+    uncertain: bool,
 }
 
 // Only immutable version ranges are cached. A lone reader can grow its
@@ -337,11 +356,13 @@ struct State {
     ids: HashMap<String, INodeNo>,
     open: HashMap<String, Open>,
     ahead: ReadAhead,
+    mirror: Arc<crate::catalog::Mirror>,
 }
 
 impl State {
     fn new(
         pool: &str,
+        mirror: Arc<crate::catalog::Mirror>,
         active: Arc<Active>,
         opts: Options,
         promote: mpsc::SyncSender<(String, Record)>,
@@ -361,6 +382,7 @@ impl State {
             ids: HashMap::from([(String::new(), INodeNo::ROOT)]),
             open: HashMap::new(),
             ahead: ReadAhead::default(),
+            mirror,
         })
     }
     fn path(&self, ino: INodeNo) -> io::Result<String> {
@@ -449,7 +471,16 @@ impl State {
             .find(|s| s.node.id == id)
             .ok_or_else(|| err(libc::EHOSTDOWN))
     }
+    fn guard(&self, name: &str) -> io::Result<()> {
+        if migration::journal(Path::new(&self.pool))?
+            .is_some_and(|(p, _, _)| Path::new(&p).starts_with(name))
+        {
+            return Err(err(libc::EBUSY));
+        }
+        Ok(())
+    }
     fn vacant(&self, name: &str) -> io::Result<()> {
+        self.guard(name)?;
         if self.root.join(name).try_exists()?
             || self.open.contains_key(name)
             || Path::new(&self.pool)
@@ -486,6 +517,7 @@ impl State {
                     stage: None,
                     delta: None,
                     dirty: false,
+                    uncertain: false,
                 },
             );
             active.insert(name.into());
@@ -501,12 +533,19 @@ impl State {
     }
     // Stage only mutations. A read-only open never downloads a whole file.
     fn stage(&mut self, name: &str, blank: bool) -> io::Result<&File> {
+        if self.open.get(name).is_some_and(|h| h.uncertain) {
+            return Err(err(libc::EIO));
+        }
         let h = self.open.get(name).ok_or_else(|| err(libc::EBADF))?;
         if h.stage.is_none() {
+            self.guard(name)?;
             let mut tmp = tempfile::Builder::new()
                 .prefix(".edit-")
                 .tempfile_in(&self.pool)?;
             let mut delta = None;
+            if blank && let Some(r) = &h.base {
+                require_online(&mut self.links, r)?;
+            }
             if !blank && let Some(r) = h.base.clone() {
                 let session = self.link(r.id)?;
                 if r.size >= MIB && session.patch_supported {
@@ -684,6 +723,9 @@ impl State {
     }
     fn commit(&mut self, name: &str) -> io::Result<()> {
         let h = self.open.get(name).ok_or_else(|| err(libc::EBADF))?;
+        if h.uncertain {
+            return Err(err(libc::EIO));
+        }
         if !h.dirty {
             return Ok(());
         }
@@ -726,12 +768,35 @@ impl State {
             (r.id, hash)
         } else {
             check(!path.try_exists()?, "new file conflict")?;
-            let dst = migration::pick(&mut self.links, size, self.opts.ingress)?;
-            let (hash, ..) =
-                dst.upload(&key, size, file, dst.write_kind(size), stage_name, |_| {
-                    Ok(())
-                })?;
-            (dst.node.id, hash)
+            // Retry only a new file whose worker could never have received
+            // COMMIT. Existing files and ambiguous commits stay pinned.
+            loop {
+                let dst = migration::pick(&mut self.links, size, self.opts.ingress)?;
+                let id = dst.node.id;
+                let mut committing = false;
+                let result = dst.upload(
+                    &key,
+                    size,
+                    stage.reopen()?,
+                    dst.write_kind(size),
+                    stage_name,
+                    |_| {
+                        committing = true;
+                        Ok(())
+                    },
+                );
+                match result {
+                    Ok((hash, ..)) => break (id, hash),
+                    Err(e) => {
+                        eprintln!("suspending failed volume {id}: {e}");
+                        self.links.retain(|s| s.node.id != id);
+                        if committing || self.links.is_empty() {
+                            self.open.get_mut(name).unwrap().uncertain = committing;
+                            return Err(e);
+                        }
+                    }
+                }
+            }
         };
         let next = Record {
             id,
@@ -739,6 +804,9 @@ impl State {
             hash,
             size,
         };
+        // The volume has committed. Never repeat this upload if publishing
+        // the local receipt fails and the kernel sends another flush.
+        self.open.get_mut(name).unwrap().uncertain = true;
         let m = file_times(self.open[name].stage.as_ref().unwrap().as_file())?;
         replace(Path::new(&self.pool), &path, &next.encode(), Some(m))?;
         if let (Some(base), Some(elapsed)) = (&old, slow_patch) {
@@ -751,7 +819,9 @@ impl State {
         }
         self.ahead.forget(h.base.as_ref());
         h.base = Some(next);
+        h.uncertain = false;
         h.dirty = false;
+        self.mirror.checkpoint(&self.pool)?;
         if let Some(r) = old {
             self.retire(&r);
         }
@@ -806,6 +876,7 @@ impl State {
     }
     fn remove(&mut self, name: &str, dir: bool) -> io::Result<()> {
         let active = self.active.lock().unwrap();
+        self.guard(name)?;
         if active.iter().any(|p| Path::new(p).starts_with(name)) {
             return Err(err(libc::EBUSY));
         }
@@ -815,6 +886,7 @@ impl State {
             None
         } else {
             let old = record(&self.pool, name)?;
+            require_online(&mut self.links, &old)?;
             fs::remove_file(&path)?;
             Some(old)
         };
@@ -823,6 +895,7 @@ impl State {
             self.paths.remove(&ino);
         }
         drop(active);
+        self.mirror.checkpoint(&self.pool)?;
         if let Some(r) = stale {
             self.retire(&r)
         }
@@ -837,6 +910,8 @@ impl State {
             return Err(err(libc::ENOTSUP));
         }
         let active = self.active.lock().unwrap();
+        self.guard(from)?;
+        self.guard(to)?;
         if active
             .iter()
             .any(|p| Path::new(p).starts_with(from) || Path::new(p).starts_with(to))
@@ -854,13 +929,16 @@ impl State {
             return Err(err(libc::EEXIST));
         }
         let prior = if dst.is_file() {
-            Some(record(&self.pool, to)?)
+            let old = record(&self.pool, to)?;
+            require_online(&mut self.links, &old)?;
+            Some(old)
         } else {
             None
         };
         // Legacy receipts derive their physical key from the old basename.
         if src.is_file() {
             let r = record(&self.pool, from)?;
+            require_online(&mut self.links, &r)?;
             if r.key == from {
                 let m = src.metadata()?;
                 replace(
@@ -889,11 +967,27 @@ impl State {
         sync_parent(&dst)?;
         sync_parent(&src)?;
         drop(active);
+        self.mirror.checkpoint(&self.pool)?;
         if let Some(r) = prior {
             self.retire(&r)
         }
         Ok(())
     }
+}
+
+fn require_online(links: &mut [Link], r: &Record) -> io::Result<()> {
+    let link = links
+        .iter_mut()
+        .find(|s| s.node.id == r.id)
+        .ok_or_else(|| err(libc::EHOSTDOWN))?;
+    link.refresh().map_err(|_| err(libc::EHOSTDOWN))?;
+    if !link.node.writable {
+        return Err(err(libc::EROFS));
+    }
+    // A failed device can still report free space from the kernel cache.
+    // Verify the physical key before dropping its only directory entry.
+    link.checked(&r.key, &r.hash, false)
+        .map_err(|_| err(libc::EIO))
 }
 
 fn done(reply: ReplyEmpty, r: io::Result<()>) {
@@ -1059,6 +1153,7 @@ impl Filesystem for Mount {
             let path = s.root.join(&p);
             fs::create_dir(&path)?;
             sync_parent(&path)?;
+            s.mirror.checkpoint(&s.pool)?;
             s.lookup(p)
         })();
         match result {

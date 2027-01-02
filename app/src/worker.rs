@@ -86,13 +86,15 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
         if !reserved
             && !matches!(
                 request.split(' ').next(),
-                Some("STAT" | "GET" | "READ" | "CHECK" | "RECOVER")
+                Some("CATINFO" | "CATALOG" | "STAT" | "GET" | "READ" | "CHECK" | "RECOVER")
             )
         {
             dir.try_lock_shared().map_err(io::Error::other)?;
             reserved = true;
         }
-        if request == "STAT" {
+        if request == "CATINFO" || request == "CATALOG" || request.starts_with("SNAPSHOT ") {
+            crate::catalog::serve(&dir, &mut input, &request)?;
+        } else if request == "STAT" {
             send(input.get_mut(), &free(&dir)?.to_string())?;
         } else if let Some(args) = request.strip_prefix("READ ") {
             let mut fields = args.splitn(3, ' ');

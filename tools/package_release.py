@@ -78,6 +78,8 @@ def package(platform, output):
             "Storage pools (KURA5)\n"
             "  Upgrade the coordinator before the volume workers. See pool.md for setup.\n"
             "  ./kura status POOL\n"
+            "  After upgrading all workers, ./kura protect POOL copies metadata to each volume.\n"
+            "  Use ./kura audit POOL to verify files. File contents have one copy.\n"
             "  ./kura put --blake3 POOL 100MB/s FILE...\n"
             "  ./kura get POOL NAME NEW_FILE\n"
             "  The input rate guides file placement. Terminal output reports actual MB/s.\n"

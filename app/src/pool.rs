@@ -134,6 +134,7 @@ fn summary(op: &str, count: usize, bytes: u128, start: Instant) {
 }
 
 struct Job<'a> {
+    path: &'a str,
     name: &'a str,
     file: File,
     bytes: u64,
@@ -150,6 +151,7 @@ impl<'a> Job<'a> {
             "source changed since preflight",
         )?;
         Ok(Self {
+            path,
             name,
             file,
             bytes: meta.len(),
@@ -305,6 +307,7 @@ fn import_group(
     let pending = pool.join("pending");
     let pending_dir = File::open(&pending)?;
     let mut receipts = Vec::with_capacity(jobs.len());
+    session.commit_started = true;
     // Replace one input handle at a time with its pending receipt.
     for (job, (_, _, hash)) in jobs.into_iter().zip(&hashes) {
         receipts.push((job.name, job.receipt(&pending, id, hash, job.name)?));
@@ -425,6 +428,21 @@ impl<'a> ImportQueue<'a> {
         } else if self.bulk_left == 0 {
             self.leading += 1;
             self.leading_bytes += bytes;
+        }
+    }
+
+    fn retry(&mut self, inputs: Vec<(&'a str, u64)>) {
+        self.small_deadline = None;
+        for (path, size) in inputs.into_iter().rev() {
+            if size > self.policy.small_bytes {
+                self.bulk_left = self.bulk_left.saturating_add(size);
+                self.leading = 0;
+                self.leading_bytes = 0;
+            } else {
+                self.leading += 1;
+                self.leading_bytes += size;
+            }
+            self.files.push_front((path, size));
         }
     }
 
@@ -601,6 +619,7 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
     let ingress = speed(rate)?;
     check(ingress > 0, "invalid ingress")?;
     let _lock = lock(pool)?;
+    let mirror = crate::catalog::Mirror::open(pool)?;
     let root = Path::new(pool);
     let mut queue = ImportQueue::preflight(root, files)?;
     let mut sessions = available(&targets(pool)?, false);
@@ -623,7 +642,8 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
     // syncing. Never queue two writers on one stream or replay a failed job.
     const LIMIT: usize = 4;
     let pack_files = pack_limit(idle.len(), LIMIT);
-    std::thread::scope(|scope| -> io::Result<()> {
+    let result = std::thread::scope(|scope| -> io::Result<()> {
+        let mut failed = None;
         let (tx, rx) = std::sync::mpsc::sync_channel(LIMIT);
         let mut running = 0;
         let mut sharing = 0u64;
@@ -636,8 +656,11 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
                 let rate = (ingress / (sharing + 1)).max(1);
                 for (i, slot) in idle.iter_mut().enumerate() {
                     if let Some(s) = slot {
-                        if s.refreshed.elapsed().as_secs() >= 10 {
-                            s.refresh()?;
+                        if s.refreshed.elapsed().as_secs() >= 10
+                            && let Err(e) = s.refresh()
+                        {
+                            eprintln!("volume {} offline: {e}", s.node.id);
+                            s.node.writable = false;
                         }
                         nodes[i] = s.node_for(kind);
                         if shares_ingress(s) {
@@ -685,15 +708,17 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
                     .saturating_add(extra_us);
                 running += 1;
                 let done = tx.clone();
+                session.commit_started = false;
                 scope.spawn(move || {
+                    let retry = jobs.iter().map(|j| (j.path, j.bytes)).collect::<Vec<_>>();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         import_group(root, &mut session, jobs, kind)
                     }))
                     .unwrap_or_else(|_| Err(io::Error::other("import panicked")));
-                    let _ = done.send((i, session, result));
+                    let _ = done.send((i, session, result, retry));
                 });
             }
-            let (i, session, result) = if let Some(deadline) = wake {
+            let (i, session, result, retry) = if let Some(deadline) = wake {
                 let remaining = deadline.saturating_sub(elapsed_us(epoch));
                 match rx.recv_timeout(Duration::from_micros(remaining)) {
                     Ok(done) => done,
@@ -703,14 +728,48 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
             } else {
                 rx.recv().map_err(io::Error::other)?
             };
-            result?;
             sharing -= u64::from(shares_ingress(&session));
-            idle[i] = Some(session);
+            if let Err(e) = result {
+                // Never replay a possibly committed job. Unstarted inputs
+                // can still make progress on independent volumes.
+                nodes[i].writable = false;
+                eprintln!("volume {} suspended: {e}", nodes[i].id);
+                use io::ErrorKind::*;
+                if !session.commit_started
+                    && matches!(
+                        e.kind(),
+                        BrokenPipe
+                            | ConnectionReset
+                            | ConnectionAborted
+                            | NotConnected
+                            | UnexpectedEof
+                            | TimedOut
+                            | WouldBlock
+                    )
+                    && nodes.iter().any(|n| n.writable)
+                {
+                    for (_, n) in &retry {
+                        total -= u128::from(*n);
+                        if nodes[i].medium == Medium::Ssd {
+                            ssd_count -= 1;
+                            ssd_bytes -= u128::from(*n);
+                        }
+                    }
+                    queue.retry(retry);
+                } else {
+                    failed.get_or_insert(e);
+                }
+            } else {
+                idle[i] = Some(session);
+            }
             running -= 1;
         }
-        Ok(())
-    })?;
+        failed.map_or(Ok(()), Err)
+    });
     drop(idle);
+    let checkpoint = mirror.checkpoint(pool);
+    result?;
+    checkpoint?;
     if io::stdout().is_terminal()
         && nodes.iter().any(|n| n.medium == Medium::Ssd)
         && nodes.iter().any(|n| n.medium == Medium::Hdd)
@@ -793,7 +852,10 @@ pub fn logical(name: &str) -> io::Result<()> {
 
 pub fn record(pool: &str, name: &str) -> io::Result<Record> {
     logical(name)?;
-    let path = Path::new(pool).join("files").join(name);
+    read_record(&Path::new(pool).join("files").join(name), name)
+}
+
+pub fn read_record(path: &Path, name: &str) -> io::Result<Record> {
     let mut text = String::new();
     let mut options = File::options();
     options.read(true);
@@ -802,7 +864,9 @@ pub fn record(pool: &str, name: &str) -> io::Result<Record> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOATIME | libc::O_NOFOLLOW);
     }
-    std::io::Read::read_to_string(&mut options.open(path)?, &mut text)?;
+    let mut f = options.open(path)?;
+    check(f.metadata()?.len() <= 512, "oversized receipt")?;
+    std::io::Read::read_to_string(&mut f, &mut text)?;
     Record::parse(&text, name)
 }
 
@@ -1107,6 +1171,7 @@ fn export_in_order(
 
 pub fn recover(pool: &str, name: &str) -> io::Result<()> {
     let _lock = lock(pool)?;
+    let mirror = crate::catalog::Mirror::open(pool)?;
     name_ok(name)?;
     let r = Record::parse(
         &fs::read_to_string(Path::new(pool).join("pending").join(name))?,
@@ -1114,7 +1179,8 @@ pub fn recover(pool: &str, name: &str) -> io::Result<()> {
     )?;
     r.session(pool)?
         .fetch(&r.key, r.size, &r.hash, io::sink(), true)?;
-    publish(Path::new(pool), &[name])
+    publish(Path::new(pool), &[name])?;
+    mirror.checkpoint(pool)
 }
 
 #[cfg(test)]
