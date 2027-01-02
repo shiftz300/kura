@@ -53,6 +53,7 @@ jobs:
           python tests/disaster.py target/release/kura
           python tests/catalog_log.py target/release/kura
           python tests/cow.py target/release/kura
+          python tests/fsck.py target/release/kura
           c++ -std=c++17 -O2 tests/touch_coords.cpp -o "$RUNNER_TEMP/touch-coords"
           "$RUNNER_TEMP/touch-coords"
           c++ -std=c++17 -O2 tests/flow_plot.cpp -o "$RUNNER_TEMP/plot"

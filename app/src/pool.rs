@@ -18,32 +18,125 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+fn new_dir(path: &str) -> io::Result<std::path::PathBuf> {
+    let path = Path::new(path);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("expected a new directory name"))?;
+    let absolute = fs::canonicalize(parent)?.join(leaf);
+    match fs::symlink_metadata(&absolute) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(absolute),
+        Ok(_) => Err(io::Error::other(format!(
+            "{} already exists",
+            path.display()
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn local_row(kind: &str, path: &Path, id: u64) -> io::Result<String> {
+    let rate = match kind {
+        "ssd" => 200,
+        "hdd" => 90,
+        _ => return Err(io::Error::other("expected ssd or hdd")),
+    };
+    let name = path
+        .to_str()
+        .filter(|s| !s.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .ok_or_else(|| io::Error::other("volume paths must be UTF-8 without whitespace"))?;
+    Ok(format!("{id} {kind} {rate}MB/s 0 - - - {name}"))
+}
+
+// Check all paths before creating anything. Never adopt, empty or replace
+// an existing directory, even after a partially failed setup.
+pub fn create(args: &[String]) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let protect = args.first().is_some_and(|a| a == "--protect");
+    let Some((pool, pairs)) = args[usize::from(protect)..].split_first() else {
+        return Err(crate::cli::invalid("create"));
+    };
+    if pairs.is_empty() || pairs.len() % 2 != 0 {
+        return Err(crate::cli::invalid("create"));
+    }
+    check(
+        !protect || pairs.len() >= 4,
+        "--protect requires two different volumes",
+    )?;
+    let root = new_dir(pool)?;
+    let mut seen = HashSet::from([root.clone()]);
+    let mut paths = Vec::new();
+    for pair in pairs.chunks_exact(2) {
+        let path = new_dir(&pair[1])?;
+        check(
+            seen.insert(path.clone()),
+            "pool and volume paths must be distinct",
+        )?;
+        local_row(&pair[0], &path, 0)?;
+        paths.push((&pair[0], path));
+    }
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let mut rows = String::new();
+    for (kind, path) in paths {
+        let id = crate::worker::init(path.to_str().unwrap())?;
+        rows.push_str(&local_row(kind, &path, id)?);
+        rows.push('\n');
+    }
+    crate::migration::replace(&root, &root.join("nodes"), rows.trim_end(), None)?;
+    File::open(root.parent().unwrap())?.sync_all()?;
+    if protect {
+        crate::catalog::protect(pool, false)?;
+    } else {
+        drop(lock(pool)?);
+    }
+    println!("Created {pool} with {} volume(s)", pairs.len() / 2);
+    Ok(())
+}
+
 pub fn status(pool: &str) -> io::Result<()> {
     let mut ok = true;
     let interactive = io::stdout().is_terminal();
-    for (id, result) in dial(&targets(pool)?, true) {
+    let targets = targets(pool)?;
+    if interactive {
+        let protected = Path::new(pool).join(".catalog-state").is_file();
+        println!(
+            "{pool}   {} volumes   metadata {}",
+            targets.len(),
+            if protected { "protected" } else { "local only" }
+        );
+        println!(
+            "{:<20}  {:<4} {:<10} {:>12} {:>14} {:>14} {:>10}",
+            "VOLUME", "TYPE", "STATE", "AVAILABLE", "SHA-256", "BLAKE3", "SYNC"
+        );
+    }
+    for (id, result) in dial(&targets, true) {
         match result {
             Ok(s) if interactive => {
+                let rate = |bps: u64| format!("{:.2} MB/s", bps as f64 / 1e6);
                 let b3 = if s.indexed {
-                    format!(
-                        "   BLAKE3 {:.2} MB/s",
-                        s.node_for(Kind::Blake3).profile.bytes_per_second as f64 / 1e6
-                    )
+                    rate(s.node_for(Kind::Blake3).profile.bytes_per_second)
                 } else {
-                    String::new()
+                    "-".into()
+                };
+                let state = if s.draining() {
+                    "draining"
+                } else if s.node.writable && s.node.write_budget_bytes > 0 {
+                    "ready"
+                } else {
+                    "read-only"
                 };
                 println!(
-                    "{id} {:?}   writable={}   available {:.2} GB   budget {}\n  estimated SHA-256 {:.2} MB/s   setup {:.2} ms   sync {:.2} ms{b3}",
-                    s.node.medium,
-                    s.node.writable,
-                    s.node.available_bytes as f64 / 1e9,
-                    if s.node.write_budget_bytes == u64::MAX {
-                        "unlimited".into()
+                    "{id:<20}  {:<4} {state:<10} {:>9.2} GB {:>14} {b3:>14} {:>7.2} ms",
+                    if s.node.medium == Medium::Ssd {
+                        "SSD"
                     } else {
-                        format!("{:.2} GB", s.node.write_budget_bytes as f64 / 1e9)
+                        "HDD"
                     },
-                    s.node.profile.bytes_per_second as f64 / 1e6,
-                    s.node.profile.setup_us as f64 / 1000.0,
+                    s.node.available_bytes as f64 / 1e9,
+                    rate(s.node.profile.bytes_per_second),
                     s.node.profile.sync_us.unwrap_or_default() as f64 / 1000.0
                 );
             }
@@ -51,7 +144,7 @@ pub fn status(pool: &str) -> io::Result<()> {
                 "{} {:?} writable={} available={} budget={} Bps={} setup_us={} sync_us={} b3_Bps={}",
                 id,
                 s.node.medium,
-                s.node.writable,
+                s.node.writable && !s.draining(),
                 s.node.available_bytes,
                 s.node.write_budget_bytes,
                 s.node.profile.bytes_per_second,
@@ -65,7 +158,11 @@ pub fn status(pool: &str) -> io::Result<()> {
             ),
             Err(e) => {
                 ok = false;
-                eprintln!("{id} unavailable: {e}");
+                if interactive {
+                    println!("{id:<20}  -    offline    {e}");
+                } else {
+                    eprintln!("{id} unavailable: {e}");
+                }
             }
         }
     }
@@ -79,7 +176,12 @@ pub fn lock(pool: &str) -> io::Result<File> {
         .truncate(false)
         .write(true)
         .open(root.join(".writer"))?;
-    lock.try_lock().map_err(io::Error::other)?;
+    lock.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => {
+            io::Error::other("pool busy — stop the other writer or unmount first")
+        }
+        std::fs::TryLockError::Error(e) => e,
+    })?;
     for sub in ["files", "pending"] {
         fs::create_dir_all(root.join(sub))?;
     }
@@ -857,18 +959,28 @@ pub fn record(pool: &str, name: &str) -> io::Result<Record> {
 }
 
 pub fn read_record(path: &Path, name: &str) -> io::Result<Record> {
-    let mut text = String::new();
-    let mut options = File::options();
-    options.read(true);
+    let (f, meta) = open_receipt(path)?;
+    parse_receipt(f, &meta, name)
+}
+
+pub fn open_receipt(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOATIME | libc::O_NOFOLLOW);
-    }
-    let mut f = options.open(path)?;
-    check(f.metadata()?.len() <= 512, "oversized receipt")?;
-    std::io::Read::read_to_string(&mut f, &mut text)?;
-    Record::parse(&text, name)
+    let flags = flags | libc::O_NOATIME;
+    let f = File::options().read(true).custom_flags(flags).open(path)?;
+    let meta = f.metadata()?;
+    Ok((f, meta))
+}
+
+pub fn parse_receipt(mut f: File, meta: &fs::Metadata, name: &str) -> io::Result<Record> {
+    check(meta.is_file(), "invalid receipt type")?;
+    let size = meta.len();
+    check(size <= 512, "oversized receipt")?;
+    let mut text = [0; 512];
+    let buf = &mut text[..size as usize];
+    std::io::Read::read_exact(&mut f, buf)?;
+    Record::parse(std::str::from_utf8(buf).map_err(io::Error::other)?, name)
 }
 
 pub fn walk(
@@ -906,13 +1018,23 @@ pub fn list(pool: &str) -> io::Result<()> {
     if !files.try_exists()? {
         return Ok(());
     }
-    let mut out = io::stdout().lock();
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let interactive = io::stdout().is_terminal();
     walk(&files, "", &mut |name| {
         let r = record(pool, name)?;
-        writeln!(out, "{}\t{}\t{}\t{name}", r.id, r.size, r.hash)?;
+        if interactive {
+            writeln!(
+                out,
+                "{:>10.3} MB  {:<20}  {name}",
+                r.size as f64 / 1e6,
+                r.id
+            )?;
+        } else {
+            writeln!(out, "{}\t{}\t{}\t{name}", r.id, r.size, r.hash)?;
+        }
         Ok(false)
     })?;
-    Ok(())
+    out.flush()
 }
 
 pub fn touch(pool: &str, name: &str) {
@@ -1185,7 +1307,9 @@ pub fn clone_file(pool: &str, source: &str, name: &str) -> io::Result<()> {
     let original = record(pool, source)?;
     let mut session = original.session(pool)?;
     check(
-        session.node.writable && original.size <= session.node.write_budget_bytes,
+        !session.draining()
+            && session.node.writable
+            && original.size <= session.node.write_budget_bytes,
         "clone exceeds session budget",
     )?;
     let cloned = Record {
@@ -1225,11 +1349,12 @@ pub fn clone_file(pool: &str, source: &str, name: &str) -> io::Result<()> {
 pub fn recover(pool: &str, name: &str) -> io::Result<()> {
     let _lock = lock(pool)?;
     let mirror = crate::catalog::Mirror::open(pool)?;
+    recover_locked(pool, name, &mirror)
+}
+
+pub fn recover_locked(pool: &str, name: &str, mirror: &crate::catalog::Mirror) -> io::Result<()> {
     name_ok(name)?;
-    let r = Record::parse(
-        &fs::read_to_string(Path::new(pool).join("pending").join(name))?,
-        name,
-    )?;
+    let r = read_record(&Path::new(pool).join("pending").join(name), name)?;
     r.session(pool)?
         .fetch(&r.key, r.size, &r.hash, io::sink(), true)?;
     publish(Path::new(pool), &[name])?;

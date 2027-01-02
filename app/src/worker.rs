@@ -15,7 +15,7 @@ use std::{
 
 const MARKER: &str = ".kura-id";
 
-pub fn init(root: &str) -> io::Result<()> {
+pub fn init(root: &str) -> io::Result<u64> {
     let id = getrandom::u64().map_err(io::Error::other)?;
     fs::DirBuilder::new().mode(0o700).create(root)?;
     let mut marker = File::options()
@@ -30,8 +30,7 @@ pub fn init(root: &str) -> io::Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     File::open(parent)?.sync_all()?;
-    println!("{id}");
-    Ok(())
+    Ok(id)
 }
 
 fn free(dir: &File) -> io::Result<u64> {
@@ -76,6 +75,10 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
         input.get_mut(),
         &format!("{VERSION} {id} {} {capacity}", free(&dir)?),
     )?;
+    // Only local range readers need a larger pipe. The kernel allocates
+    // payload pages on demand. Keep the default if a quota prevents growth.
+    #[cfg(target_os = "linux")]
+    let mut tune_reader = staging.is_some();
     let mut cache = Cache::default();
     let mut replica = crate::catalog::Replica::default();
     while !input.fill_buf()?.is_empty() {
@@ -97,6 +100,7 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
                         | "GET"
                         | "READ"
                         | "CHECK"
+                        | "INVENTORY"
                         | "RECOVER"
                 )
             )
@@ -109,12 +113,31 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
             Some("LOGINFO" | "HISTORY" | "CATINFO" | "CATALOG" | "SNAPSHOT" | "APPEND")
         ) {
             replica.serve(&dir, &mut input, &request)?;
+        } else if request == "INVENTORY" {
+            inventory(&mut input)?;
         } else if let Some(args) = request.strip_prefix("CLONE ") {
             let (floor, args) = args
                 .split_once(' ')
                 .ok_or_else(|| io::Error::other("missing clone reserve"))?;
             check(free(&dir)? > number(floor)?, "insufficient space for clone")?;
             crate::cow::clone_version(&dir, &mut input, args)?;
+        } else if matches!(request.as_str(), "FRESH" | "EMPTY") {
+            let mut empty = true;
+            for item in fs::read_dir(".")? {
+                let item = item?;
+                if item.file_name() == MARKER {
+                    continue;
+                }
+                if request == "EMPTY"
+                    && item.file_name() == ".kura-catalog"
+                    && item.file_type()?.is_file()
+                {
+                    continue;
+                }
+                empty = false;
+                break;
+            }
+            send(input.get_mut(), if empty { "EMPTY" } else { "OCCUPIED" })?;
         } else if request == "COW" {
             let method = crate::cow::probe()?;
             send(input.get_mut(), method)?;
@@ -127,6 +150,11 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
             check(n <= MIB, "range too large")?;
             let name = fields.next().unwrap_or("");
             name_ok(name)?;
+            #[cfg(target_os = "linux")]
+            if tune_reader && n >= 128 << 10 {
+                tune_reader = false;
+                let _ = rustix::pipe::fcntl_setpipe_size(io::stdout(), BLOCK);
+            }
             // Keep the short header and its first data bytes in one write.
             const HEADER: &[u8] = b"DATA\n";
             let mut buf = vec![0; HEADER.len() + n as usize];
@@ -273,6 +301,41 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
         }
     }
     Ok(())
+}
+
+// Stream one bounded line per physical key. The fast path uses directory
+// metadata only for ordinary files and never follows a symlink.
+fn inventory(input: &mut Channel) -> io::Result<()> {
+    let mut out = io::BufWriter::with_capacity(32 * 1024, input.get_mut());
+    let meta = crate::catalog::replica_info().unwrap_or_else(|_| "INVALID".into());
+    writeln!(out, "INVENTORY {meta}")?;
+    for item in fs::read_dir(".")? {
+        let item = item?;
+        let name = item.file_name();
+        if name == MARKER || name == ".kura-catalog" {
+            continue;
+        }
+        let Some(key) = name.to_str().filter(|s| name_ok(s).is_ok()) else {
+            let label: String = name.to_string_lossy().escape_default().take(420).collect();
+            writeln!(out, "EXTRA {label}")?;
+            continue;
+        };
+        let size = item.file_type().and_then(|ty| {
+            if ty.is_file() {
+                Ok(item.metadata()?.len())
+            } else if ty.is_dir() {
+                Version::checked_layout(key)
+            } else {
+                Err(io::Error::other("unexpected object type"))
+            }
+        });
+        match size {
+            Ok(n) => writeln!(out, "FILE {n} {key}")?,
+            Err(_) => writeln!(out, "INVALID {key}")?,
+        }
+    }
+    writeln!(out, "END")?;
+    out.flush()
 }
 
 // Only a locally launched worker receives a directory handle. Never accept

@@ -13,6 +13,7 @@ use std::{
 pub struct Target {
     pub id: u64,
     pub medium: Medium,
+    pub draining: bool,
     catalog: PathBuf,
     speed: u64,
     floor: u64,
@@ -70,9 +71,13 @@ pub fn speed(value: &str) -> io::Result<u64> {
 }
 
 pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
+    parse_targets(pool, &fs::read_to_string(Path::new(pool).join("nodes"))?)
+}
+
+pub fn parse_targets(pool: &str, text: &str) -> io::Result<Vec<Target>> {
     let mut targets = Vec::new();
     let mut ids = HashSet::new();
-    for entry in fs::read_to_string(std::path::Path::new(pool).join("nodes"))?.lines() {
+    for entry in text.lines() {
         let entry = entry.trim();
         if entry.is_empty() || entry.starts_with('#') {
             continue;
@@ -85,7 +90,8 @@ pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
         };
         let id = number(id)?;
         check(ids.insert(id), "duplicate volume ID")?;
-        let medium = match kind {
+        let draining = kind.ends_with(":drain");
+        let medium = match kind.strip_suffix(":drain").unwrap_or(kind) {
             "ssd" => Medium::Ssd,
             "hdd" => Medium::Hdd,
             _ => return Err(io::Error::other("unknown medium")),
@@ -137,6 +143,7 @@ pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
             (budget, u64::MAX)
         };
         targets.push(Target {
+            draining,
             daily,
             id,
             medium,
@@ -362,6 +369,8 @@ pub fn wear(pool: &str) -> io::Result<()> {
     Ok(())
 }
 
+pub const CHECK_WINDOW: usize = 12;
+
 pub struct Session {
     usage: SharedUsage,
     charged: bool,
@@ -573,6 +582,7 @@ impl Target {
 impl Session {
     pub fn node_for(&self, kind: Kind) -> Node {
         let mut n = self.node;
+        n.writable &= !self.target.draining;
         if kind == Kind::Blake3 {
             n.profile = self.b3_profile;
         }
@@ -620,6 +630,27 @@ impl Session {
         }
     }
 
+    pub fn draining(&self) -> bool {
+        self.target.draining
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_draining(&mut self, draining: bool) {
+        self.target.draining = draining;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn check_empty(&mut self, adding: bool) -> io::Result<()> {
+        send(
+            self.channel.get_mut(),
+            if adding { "FRESH" } else { "EMPTY" },
+        )?;
+        check(
+            line(&mut self.channel)? == "EMPTY",
+            "volume is not empty or needs a newer worker",
+        )
+    }
+
     pub fn local(&self) -> bool {
         matches!(self.target.endpoint, Endpoint::Local { .. })
     }
@@ -657,6 +688,34 @@ impl Session {
             }
             result => result,
         }
+    }
+
+    // Never pipeline destructive RETIRE requests. Twelve maximum-length
+    // CHECK commands fit in a 4 KiB window; the replies are at most 72 bytes.
+    pub fn check_many<'a>(
+        &mut self,
+        items: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> io::Result<[bool; CHECK_WINDOW]> {
+        use std::fmt::Write;
+        let mut request = String::new();
+        let mut count = 0;
+        for (key, hash) in items {
+            name_ok(key)?;
+            check(count < CHECK_WINDOW, "too many checks")?;
+            writeln!(request, "CHECK {hash} {key}").unwrap();
+            count += 1;
+        }
+        let mut results = [false; CHECK_WINDOW];
+        self.channel.get_mut().write_all(request.as_bytes())?;
+        self.channel.get_mut().flush()?;
+        for ok in &mut results[..count] {
+            *ok = match line(&mut self.channel)?.as_str() {
+                "OK" => true,
+                "ERROR" => false,
+                _ => return Err(io::Error::other("invalid check reply")),
+            };
+        }
+        Ok(results)
     }
 
     pub fn checked(&mut self, key: &str, hash: &str, retire: bool) -> io::Result<()> {

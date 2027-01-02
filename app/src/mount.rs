@@ -1,4 +1,5 @@
-//! One FUSE request loop and one optional cold-file mover in the same process.
+//! Bounded FUSE dispatch and one background mover in the same process.
+mod volume;
 use crate::{
     migration::{self, Active, Options, replace},
     pool::{self, Record, logical, record, touch},
@@ -18,6 +19,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tempfile::NamedTempFile;
+pub use volume::command as volume;
 
 const TTL: Duration = Duration::ZERO;
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
@@ -46,7 +48,6 @@ pub fn run(pool: &str, dir: &str, opts: Options) -> io::Result<()> {
     let mirror = Arc::new(crate::catalog::Mirror::open(pool)?);
     // A missing migration endpoint must not prevent mounting other files.
     // Keep both physical versions untouched until explicit recovery.
-    let mut can_move = true;
     if let Err(e) = migration::resume(pool, &mirror) {
         let Some((name, a, b)) = migration::journal(Path::new(pool))? else {
             return Err(e);
@@ -54,12 +55,14 @@ pub fn run(pool: &str, dir: &str, opts: Options) -> io::Result<()> {
         let current = record(pool, &name)?;
         check(current == a || current == b, "move journal conflict")?;
         eprintln!("degraded mount: deferring move of {name}: {e}");
-        can_move = false;
     }
     let active = Arc::new(Active::default());
     let (promote, rx) = mpsc::sync_channel(1);
     let state = State::new(pool, mirror.clone(), active.clone(), opts, promote)?;
     let mut config = Config::default();
+    // A blocked disk must leave dispatch capacity for the other volumes,
+    // including volumes added after mount.
+    config.n_threads = Some(DISPATCHERS);
     config.mount_options = vec![
         MountOption::FSName("kura".into()),
         MountOption::DefaultPermissions,
@@ -68,41 +71,21 @@ pub fn run(pool: &str, dir: &str, opts: Options) -> io::Result<()> {
         MountOption::NoExec,
         MountOption::NoAtime,
     ];
-    let session = Session::new(Mount(Mutex::new(state)), dir, &config)?;
+    let listener = volume::listen(pool)?;
+    let nodes = fs::read_to_string(Path::new(pool).join("nodes"))?;
+    let state = Arc::new(Mutex::new(state));
+    let weak = Arc::downgrade(&state);
+    let session = Session::new(Mount(state, std::sync::Condvar::new()), dir, &config)?;
     std::thread::scope(|scope| {
-        if opts.interval > 0 && can_move {
-            scope.spawn(move || {
-                let mut disks = Vec::new();
-                let mut sources = HashMap::new();
-                loop {
-                    let hot = match rx.recv_timeout(Duration::from_secs(opts.interval)) {
-                        Ok(event) => Some(event),
-                        Err(mpsc::RecvTimeoutError::Timeout) => None,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    if let Err(e) = migration::cycle(
-                        pool,
-                        &mirror,
-                        opts,
-                        &active,
-                        &mut disks,
-                        &mut sources,
-                        hot,
-                    ) {
-                        eprintln!("migration: {e}");
-                        disks.clear();
-                        sources.clear();
-                    }
-                }
-            });
-        }
+        scope.spawn(move || volume::run(listener, weak, pool, opts, rx, nodes));
         session.run()
     })
 }
 
-struct Mount(Mutex<State>);
+struct Mount(Arc<Mutex<State>>, std::sync::Condvar);
 /// Bytes below keep come from the immutable base unless overwritten.
 /// Bytes beyond keep are holes or local writes in the sparse staging file.
+#[derive(Clone)]
 struct Delta {
     keep: u64,
     ranges: Vec<std::ops::Range<u64>>,
@@ -139,6 +122,7 @@ struct Open {
 
 // Only immutable version ranges are cached. A lone reader can grow its
 // window to 1 MiB. Additional readers share up to seven 128 KiB windows.
+const DISPATCHERS: usize = 4;
 const READ_STREAMS: usize = 8;
 const TRACK_WINDOW: usize = 128 << 10;
 
@@ -166,7 +150,7 @@ impl Window {
 #[derive(Default)]
 struct ReadAhead {
     recent: VecDeque<Window>,
-    // One optional authenticated stream per mount, never one per open file.
+    // One optional authenticated stream per cached volume, never one per open file.
     // Only READ is issued on it. The primary link stays at a clean command
     // boundary even when an application seeks, writes or closes mid-reply.
     dialer: Option<std::thread::JoinHandle<()>>,
@@ -342,11 +326,52 @@ impl ReadAhead {
     }
 }
 
+// One command stream per volume. A range reader never needs the mount
+// lock to finish or send its reply. Other commands may lock state then I/O,
+// never in reverse order.
+struct Volume {
+    id: u64,
+    space: (u64, u64),
+    io: Arc<Mutex<VolumeIo>>,
+}
+
+struct VolumeIo {
+    link: Link,
+    ahead: ReadAhead,
+}
+
+impl Volume {
+    fn space(link: &Link) -> (u64, u64) {
+        if link.draining() {
+            return (0, 0);
+        }
+        let free = if link.node.writable {
+            link.node.available_bytes.min(link.node.write_budget_bytes)
+        } else {
+            0
+        };
+        (link.capacity / 4096, free / 4096)
+    }
+    fn new(link: Link) -> Self {
+        Self {
+            id: link.node.id,
+            space: Self::space(&link),
+            io: Arc::new(Mutex::new(VolumeIo {
+                link,
+                ahead: ReadAhead::default(),
+            })),
+        }
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, VolumeIo> {
+        self.io.lock().unwrap()
+    }
+}
+
 struct State {
     pool: String,
     root: PathBuf,
     active: Arc<Active>,
-    links: Vec<Link>,
+    links: Vec<Volume>,
     opts: Options,
     promote: mpsc::SyncSender<(String, Record)>,
     // One candidate, regardless of the size of the catalog.
@@ -355,7 +380,9 @@ struct State {
     paths: HashMap<INodeNo, (String, u64)>,
     ids: HashMap<String, INodeNo>,
     open: HashMap<String, Open>,
-    ahead: ReadAhead,
+    cached: VecDeque<u64>,
+    // Only present while a dispatcher is doing I/O outside state.
+    committing: HashMap<INodeNo, u64>,
     mirror: Arc<crate::catalog::Mirror>,
 }
 
@@ -373,7 +400,7 @@ impl State {
             pool: pool.into(),
             root: Path::new(pool).join("files"),
             active,
-            links,
+            links: links.into_iter().map(Volume::new).collect(),
             opts,
             promote,
             last_edit: None,
@@ -381,7 +408,8 @@ impl State {
             paths: HashMap::from([(INodeNo::ROOT, (String::new(), 1))]),
             ids: HashMap::from([(String::new(), INodeNo::ROOT)]),
             open: HashMap::new(),
-            ahead: ReadAhead::default(),
+            cached: VecDeque::new(),
+            committing: HashMap::new(),
             mirror,
         })
     }
@@ -427,22 +455,27 @@ impl State {
         }
     }
     fn attr(&self, ino: INodeNo, name: &str) -> io::Result<FileAttr> {
-        let staged = self.open.get(name).and_then(|h| h.stage.as_ref());
-        let meta = match staged {
-            Some(file) => file.as_file().metadata()?,
-            None => fs::symlink_metadata(self.root.join(name))?,
+        // One descriptor pins the same receipt for attributes and length.
+        // Already open handles have a pinned version or an editable stage.
+        let handle = self.open.get(name);
+        let (meta, size) = if let Some(file) = handle.and_then(|h| h.stage.as_ref()) {
+            let meta = file.as_file().metadata()?;
+            let size = meta.len();
+            (meta, size)
+        } else if let Some(base) = handle.and_then(|h| h.base.as_ref()) {
+            let meta = fs::symlink_metadata(self.root.join(name))?;
+            check(meta.is_file(), "invalid receipt")?;
+            (meta, base.size)
+        } else {
+            let (file, meta) = crate::pool::open_receipt(&self.root.join(name))?;
+            let size = if meta.is_dir() {
+                0
+            } else {
+                crate::pool::parse_receipt(file, &meta, name)?.size
+            };
+            (meta, size)
         };
         let dir = meta.is_dir();
-        if !dir && !meta.is_file() {
-            return Err(err(libc::EIO));
-        }
-        let size = if dir {
-            0
-        } else if staged.is_some() {
-            meta.len()
-        } else {
-            record(&self.pool, name)?.size
-        };
         Ok(FileAttr {
             ino,
             size,
@@ -465,11 +498,65 @@ impl State {
             flags: 0,
         })
     }
-    fn link(&mut self, id: u64) -> io::Result<&mut Link> {
+    fn volume(&self, id: u64) -> io::Result<&Volume> {
         self.links
-            .iter_mut()
-            .find(|s| s.node.id == id)
+            .iter()
+            .find(|v| v.id == id)
             .ok_or_else(|| err(libc::EHOSTDOWN))
+    }
+    // Limit retained windows and speculative TLS peers independently of
+    // volume count. The current reader owns a dispatcher, so at most three
+    // other readers can be busy and at least one cache is evictable.
+    fn cache(&mut self, id: u64) {
+        if self.cached.front() == Some(&id) {
+            return;
+        }
+        if let Some(i) = self.cached.iter().position(|&v| v == id) {
+            self.cached.remove(i);
+        } else if self.cached.len() == DISPATCHERS {
+            let victim = self
+                .cached
+                .iter()
+                .rposition(|&other| {
+                    let Ok(v) = self.volume(other) else {
+                        return true;
+                    };
+                    let Ok(mut io) = v.io.try_lock() else {
+                        return false;
+                    };
+                    io.ahead = ReadAhead::default();
+                    true
+                })
+                .expect("one dispatcher is reserving a cache");
+            self.cached.remove(victim);
+        }
+        self.cached.push_front(id);
+    }
+    fn forget_version(&self, r: Option<&Record>) {
+        if let Some(r) = r
+            && let Ok(v) = self.volume(r.id)
+        {
+            v.lock().ahead.forget(Some(r));
+        }
+    }
+    fn destination(&self, size: u64) -> io::Result<Option<u64>> {
+        // Never wait on a set of volumes under the namespace lock. A
+        // transiently busy volume is not evidence of a full filesystem.
+        let mut ready: Vec<_> = self
+            .links
+            .iter()
+            .filter(|v| !self.committing.values().any(|&id| id == v.id))
+            .filter_map(|v| v.io.try_lock().ok())
+            .collect();
+        let selected = migration::pick(
+            ready.iter_mut().map(|v| &mut v.link),
+            size,
+            self.opts.ingress,
+        );
+        if selected.is_err() && ready.len() < self.links.len() {
+            return Ok(None);
+        }
+        selected.map(Some)
     }
     fn guard(&self, name: &str) -> io::Result<()> {
         if migration::journal(Path::new(&self.pool))?
@@ -502,9 +589,10 @@ impl State {
                 None
             } else {
                 let r = record(&self.pool, name)?;
-                if !self.links.iter().any(|s| s.node.id == r.id) {
-                    self.links
-                        .push(r.session(&self.pool).map_err(|_| err(libc::EHOSTDOWN))?);
+                if !self.links.iter().any(|s| s.id == r.id) {
+                    self.links.push(Volume::new(
+                        r.session(&self.pool).map_err(|_| err(libc::EHOSTDOWN))?,
+                    ));
                 }
                 touch(&self.pool, name);
                 Some(r)
@@ -544,10 +632,10 @@ impl State {
                 .tempfile_in(&self.pool)?;
             let mut delta = None;
             if blank && let Some(r) = &h.base {
-                require_online(&mut self.links, r)?;
+                self.require_online(r)?;
             }
             if !blank && let Some(r) = h.base.clone() {
-                let session = self.link(r.id)?;
+                let session = &mut self.volume(r.id)?.lock().link;
                 if r.size >= MIB && session.patch_supported {
                     tmp.as_file().set_len(r.size)?;
                     delta = Some(Delta {
@@ -576,64 +664,6 @@ impl State {
         h.dirty = true;
         Ok(())
     }
-    fn read(&mut self, name: &str, offset: u64, n: u32) -> io::Result<Vec<u8>> {
-        let h = self.open.get(name).ok_or_else(|| err(libc::EBADF))?;
-        let len = if let Some(tmp) = &h.stage {
-            tmp.as_file().metadata()?.len()
-        } else {
-            h.base.as_ref().unwrap().size
-        };
-        let mut buf = vec![0; len.saturating_sub(offset).min(n.into()) as usize];
-        if buf.is_empty() {
-            return Ok(buf);
-        }
-        if let Some(delta) = &h.delta {
-            let r = h.base.as_ref().unwrap();
-            let end = offset + buf.len() as u64;
-            let first = delta.ranges.partition_point(|r| r.end <= offset);
-            let source = self
-                .links
-                .iter_mut()
-                .find(|s| s.node.id == r.id)
-                .ok_or_else(|| err(libc::EHOSTDOWN))?;
-            // Coalesce gaps into a single base read for scattered updates.
-            // Skip it entirely if the requested base bytes are all staged.
-            let old_end = end.min(delta.keep);
-            let covered = delta
-                .ranges
-                .get(first)
-                .is_some_and(|r| r.start <= offset && r.end >= old_end);
-            if offset < old_end && !covered {
-                self.ahead.read(
-                    r,
-                    offset,
-                    &mut buf[..(old_end - offset) as usize],
-                    delta.keep,
-                    source,
-                )?;
-            }
-            let stage = h.stage.as_ref().unwrap().as_file();
-            for span in delta.ranges[first..]
-                .iter()
-                .take_while(|span| span.start < end)
-            {
-                let a = span.start.max(offset);
-                let b = span.end.min(end);
-                stage.read_exact_at(&mut buf[(a - offset) as usize..(b - offset) as usize], a)?;
-            }
-        } else if let Some(tmp) = &h.stage {
-            tmp.as_file().read_exact_at(&mut buf, offset)?;
-        } else {
-            let r = h.base.as_ref().unwrap();
-            let link = self
-                .links
-                .iter_mut()
-                .find(|s| s.node.id == r.id)
-                .ok_or_else(|| err(libc::EHOSTDOWN))?;
-            self.ahead.read(r, offset, &mut buf, r.size, link)?;
-        }
-        Ok(buf)
-    }
     // Bound extent metadata even for a long sequence of scattered writes.
     // Build a verified full version before abandoning the sparse overlay.
     fn materialize(&mut self, name: &str) -> io::Result<()> {
@@ -641,7 +671,9 @@ impl State {
             .prefix(".edit-")
             .tempfile_in(&self.pool)?;
         let r = self.open[name].base.clone().unwrap();
-        self.link(r.id)?
+        self.volume(r.id)?
+            .lock()
+            .link
             .fetch(&r.key, r.size, &r.hash, full.as_file_mut(), false)?;
         let h = self.open.get_mut(name).unwrap();
         let delta = h.delta.as_ref().unwrap();
@@ -687,8 +719,8 @@ impl State {
     }
     fn retire(&mut self, r: &Record) {
         if let Err(e) = self
-            .link(r.id)
-            .and_then(|s| s.checked(&r.key, &r.hash, true))
+            .volume(r.id)
+            .and_then(|v| v.lock().link.checked(&r.key, &r.hash, true))
         {
             eprintln!("retained old version {} on {}: {e}", r.key, r.id);
         }
@@ -700,8 +732,12 @@ impl State {
         let candidates: Vec<_> = self
             .links
             .iter()
-            .filter(|s| s.indexed && s.node.medium == Medium::Ssd)
-            .map(|s| s.node_for(s.write_kind(next.size)))
+            .filter_map(|v| {
+                let io = v.io.try_lock().ok()?;
+                let s = &io.link;
+                (s.indexed && s.node.medium == Medium::Ssd)
+                    .then(|| s.node_for(s.write_kind(next.size)))
+            })
             .filter(|n| n.daily_left >= next.size)
             .collect();
         let request = Placement {
@@ -722,96 +758,15 @@ impl State {
             .is_some_and(|(r, when, _)| r == old && when.elapsed() < Duration::from_secs(300));
         self.last_edit = Some((next.clone(), Instant::now(), repeated));
     }
-    fn commit(&mut self, name: &str) -> io::Result<()> {
-        let h = self.open.get(name).ok_or_else(|| err(libc::EBADF))?;
-        if h.uncertain {
-            return Err(err(libc::EIO));
-        }
-        if !h.dirty {
-            return Ok(());
-        }
-        let stage = h.stage.as_ref().unwrap();
-        let file = stage.reopen()?;
-        let stage_name = stage.path().file_name().and_then(OsStr::to_str);
-        let size = file.metadata()?.len();
-        let old = h.base.clone();
+    fn publish(
+        &mut self,
+        name: &str,
+        next: Record,
+        slow_patch: Option<Duration>,
+    ) -> io::Result<()> {
         let path = self.root.join(name);
-        let key = migration::key()?;
-        let mut slow_patch = None;
-        let (id, hash) = if let Some(r) = &old {
-            check(record(&self.pool, name)? == *r, "stale edit")?;
-            let dst = self
-                .links
-                .iter_mut()
-                .find(|s| s.node.id == r.id)
-                .ok_or_else(|| err(libc::EHOSTDOWN))?;
-            dst.commit_started = false;
-            let result = if let Some(delta) = &h.delta {
-                let started = Instant::now();
-                let result = dst.patch(r, &key, &file, delta.keep, &delta.ranges, self.opts.cow);
-                if dst.node.medium == Medium::Hdd
-                    && size >= MIB
-                    && size <= self.opts.promote
-                    && delta.keep == size
-                    && r.size == size
-                    && delta.ranges.iter().map(|x| x.end - x.start).sum::<u64>() <= BLOCK as u64
-                {
-                    slow_patch = Some(started.elapsed());
-                }
-                result
-            } else {
-                dst.upload(&key, size, file, dst.write_kind(size), stage_name, |_| {
-                    Ok(())
-                })
-                .and_then(|(hash, ..)| {
-                    dst.checked(&key, &hash, false)?;
-                    Ok(hash)
-                })
-            };
-            if dst.commit_started && result.is_err() {
-                // A kernel flush after a lost ACK must not publish another key.
-                self.open.get_mut(name).unwrap().uncertain = true;
-                eprintln!("unconfirmed edit {name} on {} key {key}", r.id);
-            }
-            (r.id, result?)
-        } else {
-            check(!path.try_exists()?, "new file conflict")?;
-            // Retry only a new file whose worker could never have received
-            // COMMIT. Existing files and ambiguous commits stay pinned.
-            loop {
-                let dst = migration::pick(&mut self.links, size, self.opts.ingress)?;
-                let id = dst.node.id;
-                let mut committing = false;
-                let result = dst.upload(
-                    &key,
-                    size,
-                    stage.reopen()?,
-                    dst.write_kind(size),
-                    stage_name,
-                    |_| {
-                        committing = true;
-                        Ok(())
-                    },
-                );
-                match result {
-                    Ok((hash, ..)) => break (id, hash),
-                    Err(e) => {
-                        eprintln!("suspending failed volume {id}: {e}");
-                        self.links.retain(|s| s.node.id != id);
-                        if committing || self.links.is_empty() {
-                            self.open.get_mut(name).unwrap().uncertain = committing;
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-        };
-        let next = Record {
-            id,
-            key,
-            hash,
-            size,
-        };
+        let old = self.open[name].base.clone();
+        let size = next.size;
         // The volume has committed. Never repeat this upload if publishing
         // the local receipt fails and the kernel sends another flush.
         self.open.get_mut(name).unwrap().uncertain = true;
@@ -825,14 +780,11 @@ impl State {
             h.stage = None;
             h.delta = None;
         }
-        self.ahead.forget(h.base.as_ref());
         h.base = Some(next);
         h.uncertain = false;
         h.dirty = false;
+        self.forget_version(old.as_ref());
         self.mirror.checkpoint(crate::catalog::Change::Path(name))?;
-        if let Some(r) = old {
-            self.retire(&r);
-        }
         Ok(())
     }
     fn close(&mut self, name: &str) {
@@ -844,7 +796,7 @@ impl State {
             return;
         }
         let h = self.open.remove(name).unwrap();
-        self.ahead.forget(h.base.as_ref());
+        self.forget_version(h.base.as_ref());
         if h.dirty
             && let Some(file) = h.stage
         {
@@ -894,7 +846,7 @@ impl State {
             None
         } else {
             let old = record(&self.pool, name)?;
-            require_online(&mut self.links, &old)?;
+            self.require_online(&old)?;
             fs::remove_file(&path)?;
             Some(old)
         };
@@ -938,7 +890,7 @@ impl State {
         }
         let prior = if dst.is_file() {
             let old = record(&self.pool, to)?;
-            require_online(&mut self.links, &old)?;
+            self.require_online(&old)?;
             Some(old)
         } else {
             None
@@ -946,7 +898,7 @@ impl State {
         // Legacy receipts derive their physical key from the old basename.
         if src.is_file() {
             let r = record(&self.pool, from)?;
-            require_online(&mut self.links, &r)?;
+            self.require_online(&r)?;
             if r.key == from {
                 let m = src.metadata()?;
                 replace(
@@ -984,19 +936,18 @@ impl State {
     }
 }
 
-fn require_online(links: &mut [Link], r: &Record) -> io::Result<()> {
-    let link = links
-        .iter_mut()
-        .find(|s| s.node.id == r.id)
-        .ok_or_else(|| err(libc::EHOSTDOWN))?;
-    link.refresh().map_err(|_| err(libc::EHOSTDOWN))?;
-    if !link.node.writable {
-        return Err(err(libc::EROFS));
+impl State {
+    fn require_online(&self, r: &Record) -> io::Result<()> {
+        let link = &mut self.volume(r.id)?.lock().link;
+        link.refresh().map_err(|_| err(libc::EHOSTDOWN))?;
+        if !link.node.writable {
+            return Err(err(libc::EROFS));
+        }
+        // A failed device can still report free space from the kernel cache.
+        // Verify the physical key before dropping its only directory entry.
+        link.checked(&r.key, &r.hash, false)
+            .map_err(|_| err(libc::EIO))
     }
-    // A failed device can still report free space from the kernel cache.
-    // Verify the physical key before dropping its only directory entry.
-    link.checked(&r.key, &r.hash, false)
-        .map_err(|_| err(libc::EIO))
 }
 
 fn done(reply: ReplyEmpty, r: io::Result<()>) {
@@ -1010,10 +961,220 @@ impl Mount {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.lock().unwrap()
     }
+    fn range(&self, ino: INodeNo, offset: u64, n: u32) -> io::Result<Vec<u8>> {
+        loop {
+            let mut s = self.file(ino);
+            let name = s.path(ino)?;
+            let h = s.open.get(&name).ok_or_else(|| err(libc::EBADF))?;
+            let len = match &h.stage {
+                Some(tmp) => tmp.as_file().metadata()?.len(),
+                None => h.base.as_ref().unwrap().size,
+            };
+            let size = len.saturating_sub(offset).min(n.into()) as usize;
+            if size == 0 {
+                return Ok(Vec::new());
+            }
+            let end = offset + size as u64;
+            let mut overlay = Vec::new();
+            let limit = if let Some(tmp) = &h.stage {
+                let stage = tmp.as_file();
+                let Some(delta) = &h.delta else {
+                    let mut buf = vec![0; size];
+                    stage.read_exact_at(&mut buf, offset)?;
+                    return Ok(buf);
+                };
+                // Snapshot only the overlapping local changes. A concurrent
+                // write can modify the stage as soon as we release state.
+                let first = delta.ranges.partition_point(|r| r.end <= offset);
+                let old_end = end.min(delta.keep);
+                let covered = delta
+                    .ranges
+                    .get(first)
+                    .is_some_and(|r| r.start <= offset && r.end >= old_end);
+                if offset >= old_end || covered {
+                    let mut buf = vec![0; size];
+                    stage.read_exact_at(&mut buf, offset)?;
+                    return Ok(buf);
+                }
+                for span in delta.ranges[first..].iter().take_while(|r| r.start < end) {
+                    let a = span.start.max(offset);
+                    let b = span.end.min(end);
+                    let mut bytes = vec![0; (b - a) as usize];
+                    stage.read_exact_at(&mut bytes, a)?;
+                    overlay.push(((a - offset) as usize, bytes));
+                }
+                delta.keep
+            } else {
+                len
+            };
+            let r = h.base.as_ref().unwrap();
+            let volume = s.volume(r.id)?.io.clone();
+            let Ok(mut io) = volume.try_lock() else {
+                // Never queue behind a range request while holding state.
+                // A concurrent commit or rejoin may change the version or
+                // session while waiting. Resolve both again after waking.
+                drop(s);
+                drop(volume.lock().unwrap());
+                continue;
+            };
+            let r = r.clone();
+            s.cache(r.id);
+            drop(s);
+            let mut buf = vec![0; size];
+            let VolumeIo { link, ahead } = &mut *io;
+            let result = ahead.read(
+                &r,
+                offset,
+                &mut buf[..(end.min(limit) - offset) as usize],
+                limit,
+                link,
+            );
+            drop(io);
+            self.1.notify_all();
+            result?;
+            for (at, bytes) in overlay {
+                buf[at..at + bytes.len()].copy_from_slice(&bytes);
+            }
+            return Ok(buf);
+        }
+    }
+
+    fn file(&self, ino: INodeNo) -> std::sync::MutexGuard<'_, State> {
+        self.1
+            .wait_while(self.state(), |s| s.committing.contains_key(&ino))
+            .unwrap()
+    }
+
     fn sync(&self, ino: INodeNo) -> io::Result<()> {
-        let mut s = self.state();
+        let mut s = self.file(ino);
         let name = s.path(ino)?;
-        s.commit(&name)
+        loop {
+            let h = s.open.get(&name).ok_or_else(|| err(libc::EBADF))?;
+            check(!h.uncertain, "unconfirmed commit")?;
+            if !h.dirty {
+                return Ok(());
+            }
+            let stage = h.stage.as_ref().unwrap();
+            let size = stage.as_file().metadata()?.len();
+            let id = if let Some(old) = &h.base {
+                check(record(&s.pool, &name)? == *old, "stale edit")?;
+                old.id
+            } else {
+                check(!s.root.join(&name).try_exists()?, "new file conflict")?;
+                let Some(id) = s.destination(size)? else {
+                    // A read can finish between probing and sleeping. Bound
+                    // that missed wakeup without holding any session lock.
+                    let (guard, _) = self.1.wait_timeout(s, Duration::from_millis(5)).unwrap();
+                    s = self
+                        .1
+                        .wait_while(guard, |s| s.committing.contains_key(&ino))
+                        .unwrap();
+                    continue;
+                };
+                id
+            };
+            if s.committing.values().any(|&v| v == id) {
+                s = self
+                    .1
+                    .wait_while(s, |s| {
+                        s.committing.contains_key(&ino) || s.committing.values().any(|&v| v == id)
+                    })
+                    .unwrap();
+                continue;
+            }
+            let key = migration::key()?;
+            let file = stage.reopen()?;
+            let local = stage
+                .path()
+                .file_name()
+                .and_then(OsStr::to_str)
+                .map(str::to_owned);
+            let old = h.base.clone();
+            let delta = h.delta.clone();
+            let opts = s.opts;
+            let volume = s.volume(id)?.io.clone();
+
+            // Freeze this inode's stage until the receipt has been published.
+            // The volume lock must be released BEFORE reacquiring state.
+            s.committing.insert(ino, id);
+            drop(s);
+            let mut io = volume.lock().unwrap();
+            let dst = &mut io.link;
+            dst.commit_started = false;
+            let mut slow_patch = None;
+            let result = if let (Some(r), Some(delta)) = (&old, delta) {
+                let started = Instant::now();
+                let result = dst.patch(r, &key, &file, delta.keep, &delta.ranges, opts.cow);
+                if dst.node.medium == Medium::Hdd
+                    && size >= MIB
+                    && size <= opts.promote
+                    && delta.keep == size
+                    && r.size == size
+                    && delta.ranges.iter().map(|x| x.end - x.start).sum::<u64>() <= BLOCK as u64
+                {
+                    slow_patch = Some(started.elapsed());
+                }
+                result
+            } else {
+                dst.upload(
+                    &key,
+                    size,
+                    file,
+                    dst.write_kind(size),
+                    local.as_deref(),
+                    |_| Ok(()),
+                )
+                .and_then(|(hash, ..)| {
+                    if old.is_some() {
+                        dst.checked(&key, &hash, false)?;
+                    }
+                    Ok(hash)
+                })
+            };
+            let started = dst.commit_started;
+            drop(io);
+            s = self.state();
+            s.committing.remove(&ino);
+            self.1.notify_all();
+            let hash = match result {
+                Ok(hash) => hash,
+                Err(e) => {
+                    if started {
+                        s.open.get_mut(&name).unwrap().uncertain = true;
+                        eprintln!("unconfirmed commit {name} on {id} key {key}");
+                    }
+                    // Only a brand new file before COMMIT may be rerouted.
+                    if old.is_none() {
+                        eprintln!("suspending failed volume {id}: {e}");
+                        s.links.retain(|v| v.id != id);
+                        s.cached.retain(|v| *v != id);
+                        if !started && !s.links.is_empty() {
+                            continue;
+                        }
+                    }
+                    return Err(e);
+                }
+            };
+            s.publish(
+                &name,
+                Record {
+                    id,
+                    key,
+                    hash,
+                    size,
+                },
+                slow_patch,
+            )?;
+            drop(s);
+            // Only retire after the local and protected receipts are durable.
+            // Neither the namespace nor another volume needs to wait for it.
+            if let Some(r) = old
+                && let Err(e) = volume.lock().unwrap().link.checked(&r.key, &r.hash, true)
+            {
+                eprintln!("retained old version {} on {}: {e}", r.key, r.id);
+            }
+            return Ok(());
+        }
     }
 }
 
@@ -1049,7 +1210,7 @@ impl Filesystem for Mount {
         _: bool,
         reply: ReplyAttr,
     ) {
-        let mut s = self.state();
+        let mut s = self.file(ino);
         let result = (|| {
             let name = s.path(ino)?;
             if c.uid.is_some() || c.gid.is_some() || c.mode.is_some() {
@@ -1062,7 +1223,9 @@ impl Filesystem for Mount {
                 }
                 let res = s.resize(&name, size);
                 if temp {
-                    let res = res.and_then(|_| s.commit(&name));
+                    drop(s);
+                    let res = res.and_then(|_| self.sync(ino));
+                    s = self.file(ino);
                     s.close(&name);
                     res?;
                 } else {
@@ -1232,7 +1395,7 @@ impl Filesystem for Mount {
         }
     }
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
-        let mut s = self.state();
+        let mut s = self.file(ino);
         match s
             .path(ino)
             .and_then(|p| s.open(&p, false, flags.0 & libc::O_TRUNC != 0))
@@ -1252,8 +1415,7 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let mut s = self.state();
-        match s.path(ino).and_then(|p| s.read(&p, off, n)) {
+        match self.range(ino, off, n) {
             Ok(b) => reply.data(&b),
             Err(e) => reply.error(e.into()),
         }
@@ -1270,7 +1432,7 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let mut s = self.state();
+        let mut s = self.file(ino);
         match s.path(ino).and_then(|p| s.write(&p, off, data)) {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(e.into()),
@@ -1292,23 +1454,24 @@ impl Filesystem for Mount {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        let mut s = self.state();
+        let mut s = self.file(ino);
         done(reply, s.path(ino).map(|n| s.close(&n)))
     }
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
         let mut s = self.state();
-        for link in &mut s.links {
-            if link.refreshed.elapsed().as_secs() >= 10 && link.refresh().is_err() {
-                link.node.writable = false;
+        let mut total = 0;
+        let mut free = 0;
+        for v in &mut s.links {
+            if let Ok(mut io) = v.io.try_lock() {
+                let link = &mut io.link;
+                if link.refreshed.elapsed().as_secs() >= 10 && link.refresh().is_err() {
+                    link.node.writable = false;
+                }
+                v.space = Volume::space(link);
             }
+            total += v.space.0;
+            free += v.space.1;
         }
-        let total = s.links.iter().map(|l| l.capacity / 4096).sum();
-        let free = s
-            .links
-            .iter()
-            .filter(|l| l.node.writable)
-            .map(|l| l.node.available_bytes.min(l.node.write_budget_bytes) / 4096)
-            .sum();
         reply.statfs(total, free, free, 0, 0, 4096, 255, 4096)
     }
 }

@@ -182,7 +182,10 @@ fn load(file: &File) -> io::Result<Vec<u8>> {
 
 // A new metadata session checks the snapshot once, streaming it through
 // the digest. Only the bounded journal needs to be buffered for LOGINFO.
-fn inspect(file: &File) -> io::Result<(Stamp, usize, usize)> {
+fn inspect(
+    file: &File,
+    fingerprint: Option<&mut blake3::Hasher>,
+) -> io::Result<(Stamp, usize, usize)> {
     let mut input = io::BufReader::new(file);
     let h = line(&mut input)?;
     let (stamp, size, hash) = header(&h)?;
@@ -196,6 +199,10 @@ fn inspect(file: &File) -> io::Result<(Stamp, usize, usize)> {
     let mut tail = Vec::new();
     input.take(MAX_LOG as u64 + 1).read_to_end(&mut tail)?;
     let view = frames(stamp, &[], &tail, tail.len())?;
+    if let Some(fingerprint) = fingerprint {
+        check(view.valid == tail.len(), "incomplete catalog journal")?;
+        fingerprint.update(hash.as_bytes()).update(&tail);
+    }
     // Force a new snapshot before writing past an incomplete final entry.
     let used = if view.valid == tail.len() {
         view.valid
@@ -203,6 +210,43 @@ fn inspect(file: &File) -> io::Result<(Stamp, usize, usize)> {
         MAX_LOG
     };
     Ok((view.stamp, view.changes.len(), used))
+}
+
+// Validate a replica locally. The coordinator needs only its generation
+// and a fingerprint of the checked snapshot digest and complete journal.
+pub fn replica_info() -> io::Result<String> {
+    let file = match open_copy() {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("NONE".into()),
+        Err(e) => return Err(e),
+    };
+    file.try_lock_shared().map_err(io::Error::other)?;
+    let mut fingerprint = blake3::Hasher::new();
+    let (stamp, ..) = inspect(&file, Some(&mut fingerprint))?;
+    Ok(format!("{} {}", stamp.text(), fingerprint.finalize()))
+}
+
+pub fn generation(root: &Path) -> io::Result<Option<(u64, u64)>> {
+    let path = root.join(STATE);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let state = fs::read_to_string(path)?;
+    let (s, config) = state
+        .trim()
+        .split_once(" log1 ")
+        .unwrap_or((state.trim(), ""));
+    let stamp = Stamp::parse(s)?;
+    if !config.is_empty() {
+        check(
+            config
+                == blake3::hash(&fs::read(root.join("nodes"))?)
+                    .to_hex()
+                    .as_str(),
+            "configuration changed since last snapshot",
+        )?;
+    }
+    Ok(Some((stamp.pool, stamp.seq)))
 }
 
 impl Replica {
@@ -219,7 +263,7 @@ impl Replica {
             };
             file.try_lock_shared().map_err(io::Error::other)?;
             if request == "LOGINFO" {
-                let (stamp, frames, bytes) = inspect(&file)?;
+                let (stamp, frames, bytes) = inspect(&file, None)?;
                 self.last = Some((stamp, file.metadata()?, frames, bytes));
                 return send(io.get_mut(), &format!("{} {frames} {bytes}", stamp.text()));
             }
@@ -292,7 +336,7 @@ impl Replica {
         } else {
             check(op == "SNAPSHOT", "invalid catalog operation")?;
             if let Some(f) = &file {
-                let prior = inspect(f)?.0;
+                let prior = inspect(f, None)?.0;
                 if prior.pool != stamp.pool || prior.seq >= stamp.seq {
                     return send(io.get_mut(), "CONFLICT");
                 }
@@ -387,7 +431,10 @@ fn snapshot(root: &Path) -> io::Result<Vec<u8>> {
     // A restore on one machine may only know paths to local members.
     // Keep the other IDs so later recovery can reattach their original volumes.
     if root.join(".catalog-members").try_exists()? {
-        for row in fs::read_to_string(root.join(".catalog-members"))?.lines() {
+        for row in fs::read_to_string(root.join(".catalog-members"))?
+            .lines()
+            .filter(|r| !r.trim().is_empty())
+        {
             let id = number(row.split_whitespace().next().unwrap_or(""))?;
             if seen.insert(id) {
                 writeln!(data, "N\t{row}")?;
@@ -535,18 +582,27 @@ impl Drop for Writer {
 
 impl Mirror {
     pub fn open(pool: &str) -> io::Result<Self> {
+        if !Path::new(pool).join(STATE).try_exists()? {
+            return Ok(Self::default());
+        }
         Self::connect(pool, Mode::Write)
     }
 
     fn connect(pool: &str, mode: Mode) -> io::Result<Self> {
+        Self::configured(
+            pool,
+            mode,
+            &fs::read_to_string(Path::new(pool).join("nodes"))?,
+        )
+    }
+
+    fn configured(pool: &str, mode: Mode, nodes: &str) -> io::Result<Self> {
         let root = Path::new(pool);
         let path = root.join(STATE);
         if mode == Mode::Write && !path.try_exists()? {
             return Ok(Self::default());
         }
-        let config = blake3::hash(&fs::read(root.join("nodes"))?)
-            .to_hex()
-            .to_string();
+        let config = blake3::hash(nodes.as_bytes()).to_hex().to_string();
         let mut full = mode != Mode::Write || root.join(OPEN).try_exists()?;
         let stamp = if path.try_exists()? {
             let state = fs::read_to_string(&path)?;
@@ -561,7 +617,7 @@ impl Mirror {
         } else {
             return Ok(Self::default());
         };
-        let targets = session::targets(pool)?;
+        let targets = session::parse_targets(pool, nodes)?;
         let count = targets.len();
         if stamp.is_none() {
             check(count >= 2, "protection needs two distinct volumes")?;
@@ -641,6 +697,68 @@ impl Mirror {
                 full,
             })),
         })
+    }
+
+    // Called under the mount's foreground lock, between complete moves.
+    // Validate membership before replacing nodes. On failure advance the
+    // revision again with the original routes, never rewind the counter.
+    #[cfg(target_os = "linux")]
+    pub fn reconfigure(
+        &self,
+        pool: &str,
+        old: &str,
+        next: &str,
+        required: Option<u64>,
+    ) -> io::Result<()> {
+        let root = Path::new(pool);
+        let path = root.join("nodes");
+        let persist = |text: &str| {
+            migration::replace(root, &path, text.strip_suffix('\n').unwrap_or(text), None)
+        };
+        check(
+            fs::read_to_string(&path)? == old,
+            "nodes changed outside the mount",
+        )?;
+        let Some(current) = &self.writer else {
+            return persist(next);
+        };
+        let fresh = Self::configured(pool, Mode::Write, next)?;
+        let mut incoming = fresh
+            .writer
+            .ok_or_else(|| io::Error::other("missing catalog state"))?
+            .into_inner()
+            .map_err(|_| io::Error::other("catalog interrupted"))?;
+        incoming.full = true;
+        let accepted =
+            |w: &Writer| required.is_none_or(|id| w.links.iter().any(|s| s.node.id == id));
+        check(
+            accepted(&incoming),
+            "new member did not accept metadata connection",
+        )?;
+        persist(next)?;
+        {
+            let mut live = current.lock().unwrap();
+            live.full = true;
+            std::mem::swap(&mut *live, &mut incoming);
+        }
+        let result = self.save(Mode::Write, None).and_then(|_| {
+            check(
+                accepted(&current.lock().unwrap()),
+                "new member did not acknowledge catalog",
+            )
+        });
+        if let Err(e) = result {
+            persist(old)?;
+            {
+                let mut live = current.lock().unwrap();
+                incoming.stamp = live.stamp;
+                live.full = true;
+                std::mem::swap(&mut *live, &mut incoming);
+            }
+            self.save(Mode::Write, None)?;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn checkpoint(&self, change: Change<'_>) -> io::Result<()> {
@@ -914,6 +1032,29 @@ pub fn restore(dest: &str, sources: &[String]) -> io::Result<()> {
             rows.push_str(&format!("{route} - - {path}\n"));
         }
         fs::write(&config, rows)?;
+    } else {
+        // Keep endpoints from the trusted file, but never re-enable placement
+        // on an evacuating disk just because that file predates the drain.
+        let text = fs::read_to_string(&config)?;
+        let mut rows = String::new();
+        for row in text.lines() {
+            let mut fields = row.split_whitespace().collect::<Vec<_>>();
+            if fields.len() == 8 && !row.trim_start().starts_with('#') {
+                let id = number(fields[0])?;
+                if let Some(medium) = routes.get(&id).and_then(|r| r.split_whitespace().nth(1))
+                    && (medium.ends_with(":drain") || fields[1].ends_with(":drain"))
+                {
+                    fields[1] = medium;
+                }
+                rows.push_str(&fields.join(" "));
+            } else {
+                rows.push_str(row);
+            }
+            rows.push('\n');
+        }
+        if rows != text {
+            migration::replace(root, &config, rows.trim_end_matches('\n'), None)?;
+        }
     }
     let targets = session::targets(pool)?;
     check(
@@ -943,35 +1084,139 @@ pub fn restore(dest: &str, sources: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+// Replay a single verified history in memory for offline comparison. Borrow
+// the frame text until replay finishes. No restore directory or fsync per row.
+#[derive(Default)]
+pub struct Index {
+    pub files: std::collections::BTreeMap<String, Option<Record>>,
+    pub pending: HashMap<String, Record>,
+    pub moving: Option<(String, Record, Record)>,
+}
+
+pub fn index(link: &mut Session, expected: (u64, u64)) -> io::Result<Index> {
+    let (stamp, data) = fetch(link)?.ok_or_else(|| io::Error::other("no metadata copy"))?;
+    check((stamp.pool, stamp.seq) == expected, "different generation")?;
+    let log = history(&data)?;
+    let mut view = Index::default();
+    for frame in std::iter::once(log.base).chain(log.changes) {
+        for row in std::str::from_utf8(frame)
+            .map_err(io::Error::other)?
+            .lines()
+        {
+            let fields: Vec<_> = row.split('\t').collect();
+            match fields.as_slice() {
+                ["N", _] => (),
+                ["F", name, body] => {
+                    view.files
+                        .insert((*name).into(), Some(Record::parse(body, name)?));
+                }
+                ["D", name] => {
+                    view.files.insert((*name).into(), None);
+                }
+                ["X", name] => {
+                    view.files.remove(*name);
+                }
+                ["P", name, body] => {
+                    view.pending
+                        .insert((*name).into(), Record::parse(body, name)?);
+                }
+                ["U", name] => {
+                    view.pending.remove(*name);
+                }
+                ["C"] => view.moving = None,
+                ["M", name, a, b] => {
+                    view.moving = Some((
+                        (*name).into(),
+                        Record::parse(a, name)?,
+                        Record::parse(b, name)?,
+                    ))
+                }
+                ["R", from, to] => {
+                    let item = view
+                        .files
+                        .remove(*from)
+                        .ok_or_else(|| io::Error::other("missing rename source"))?;
+                    if item.is_none() {
+                        let prefix = format!("{from}/");
+                        let children: Vec<_> = view
+                            .files
+                            .range(prefix.clone()..)
+                            .take_while(|(p, _)| p.starts_with(&prefix))
+                            .map(|(p, _)| p.clone())
+                            .collect();
+                        for path in children {
+                            let child = view.files.remove(&path).unwrap();
+                            view.files
+                                .insert(format!("{to}/{}", &path[prefix.len()..]), child);
+                        }
+                    }
+                    view.files.insert((*to).into(), item);
+                }
+                _ => return Err(io::Error::other("invalid catalog row")),
+            }
+        }
+    }
+    Ok(view)
+}
+
+// Preserve the original output order while batching checks on each
+// volume. The bound limits both receipt memory and protocol backpressure.
 pub fn audit(pool: &str) -> io::Result<()> {
+    use std::io::IsTerminal;
     let mut links: HashMap<_, _> = session::available(&session::targets(pool)?, true)
         .into_iter()
         .map(|s| (s.node.id, s))
         .collect();
-    let mut missing = HashSet::new();
     let files = Path::new(pool).join("files");
-    if files.try_exists()? {
-        pool::walk(&files, "", &mut |name| {
-            let r = pool::record(pool, name)?;
-            let status = match links.get_mut(&r.id) {
-                None => "offline",
-                Some(s) => {
-                    if s.checked(&r.key, &r.hash, false).is_ok() {
-                        "ok"
-                    } else {
-                        "unverified"
-                    }
-                }
+    let interactive = io::stdout().is_terminal();
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut total = 0;
+    let mut errors = 0;
+    let mut flush = |rows: &mut Vec<(String, Record)>| -> io::Result<()> {
+        let mut result = ["offline"; 128];
+        let mut indices = HashMap::<u64, Vec<usize>>::new();
+        for (i, (_, r)) in rows.iter().enumerate() {
+            indices.entry(r.id).or_default().push(i);
+        }
+        for (id, group) in indices {
+            let Some(link) = links.get_mut(&id) else {
+                continue;
             };
-            if status != "ok" {
-                missing.insert(r.id);
+            for batch in group.chunks(session::CHECK_WINDOW) {
+                let check = link.check_many(batch.iter().map(|&i| {
+                    let r = &rows[i].1;
+                    (r.key.as_str(), r.hash.as_str())
+                }));
+                let Ok(passed) = check else {
+                    links.remove(&id);
+                    break;
+                };
+                for (&i, ok) in batch.iter().zip(passed) {
+                    result[i] = if ok { "ok" } else { "unverified" };
+                }
             }
-            println!("{status}\t{}\t{}\t{name}", r.id, r.size);
-            Ok(false)
-        })?;
+        }
+        for ((name, r), status) in rows.drain(..).zip(result) {
+            total += 1;
+            errors += usize::from(status != "ok");
+            if !interactive || status != "ok" {
+                writeln!(out, "{status}\t{}\t{}\t{name}", r.id, r.size)?;
+            }
+        }
+        Ok(())
+    };
+    let mut rows = Vec::with_capacity(128);
+    pool::walk(&files, "", &mut |name| {
+        rows.push((name.into(), pool::record(pool, name)?));
+        if rows.len() == 128 {
+            flush(&mut rows)?;
+        }
+        Ok(false)
+    })?;
+    flush(&mut rows)?;
+    if interactive {
+        writeln!(out, "{total} files checked, {errors} failed")?;
     }
-    check(
-        missing.is_empty(),
-        "some files are offline or failed verification",
-    )
+    out.flush()?;
+    check(errors == 0, "some files are offline or failed verification")
 }

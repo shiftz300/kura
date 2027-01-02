@@ -852,3 +852,23 @@ fn soft_target_counts_across_commands_and_resets_by_utc_day() {
         "{report}"
     );
 }
+
+#[test]
+fn persistent_drain_keeps_existing_files_readable_and_excludes_new_placement() {
+    let p = Pool::new();
+    p.write("held", b"old");
+    success(p.cmd(&["put", ".", "100MB/s", "held"]));
+    let original = fs::read_to_string(p.path("nodes")).unwrap();
+    p.write("original", &original);
+    p.write("nodes", original.replace(" ssd ", " ssd:drain "));
+    success(p.cmd(&["protect", "."]));
+    p.verify("held", "flash");
+    p.fail(&["clone", ".", "held", "branch"]);
+    p.write("fresh", b"new");
+    success(p.cmd(&["put", ".", "100MB/s", "fresh"]));
+    p.verify("fresh", "disk");
+    success(p.cmd(&["restore", "rebuilt", "original"]));
+    let rows = fs::read_to_string(p.path("rebuilt/nodes")).unwrap();
+    assert!(rows.contains("ssd:drain"));
+    success(p.cmd(&["audit", "rebuilt"]));
+}

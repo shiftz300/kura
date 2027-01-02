@@ -64,11 +64,15 @@ fn unsupported(e: &io::Error) -> bool {
     )
 }
 
-fn regular(path: &Path) -> io::Result<File> {
-    let f = File::options()
+fn open_path(path: &Path) -> io::Result<File> {
+    File::options()
         .read(true)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)?;
+        .open(path)
+}
+
+fn regular(path: &Path) -> io::Result<File> {
+    let f = open_path(path)?;
     check(f.metadata()?.is_file(), "not a regular file")?;
     Ok(f)
 }
@@ -97,12 +101,14 @@ impl Version {
     pub fn open(key: &str) -> io::Result<Self> {
         name_ok(key)?;
         let path = Path::new(key);
-        if fs::symlink_metadata(path)?.is_dir() {
+        let base = open_path(path)?;
+        let meta = base.metadata()?;
+        if meta.is_dir() {
             check(managed(key), "not a managed version")?;
             return Self::layered(path);
         }
-        let base = regular(path)?;
-        let size = base.metadata()?.len();
+        check(meta.is_file(), "not a regular file")?;
+        let size = meta.len();
         Ok(Self {
             base,
             size,
@@ -175,6 +181,16 @@ impl Version {
             manifest: Some(map_file),
             used,
         })
+    }
+
+    pub fn checked_layout(key: &str) -> io::Result<u64> {
+        let version = Self::open(key)?;
+        let count = fs::read_dir(key)?.try_fold(0usize, |n, item| item.map(|_| n + 1))?;
+        check(
+            count == 2 + version.layers.len(),
+            "extra files in layered version",
+        )?;
+        Ok(version.len())
     }
 
     pub fn plain(&self) -> bool {

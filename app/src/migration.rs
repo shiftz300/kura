@@ -23,6 +23,7 @@ pub struct Options {
     pub minimum: u64,
     pub promote: u64,
     pub cow: bool,
+    pub balance: u64,
 }
 
 impl Options {
@@ -34,9 +35,14 @@ impl Options {
             minimum: 64 * MIB,
             promote: 0,
             cow: false,
+            balance: 10,
         };
         for a in args {
             match a.split_once('=') {
+                Some(("--balance-percent", n)) => {
+                    o.balance = number(n)?;
+                    check(o.balance <= 100, "invalid balance percent")?;
+                }
                 Some(("--cow", "auto")) => o.cow = true,
                 Some(("--cold-secs", n)) => o.cold = number(n)?,
                 Some(("--min-mib", n)) => o.minimum = mib(n)?,
@@ -83,18 +89,22 @@ pub fn replace(
 }
 
 #[cfg(target_os = "linux")]
-pub fn pick(sessions: &mut [Session], size: u64, ingress: u64) -> io::Result<&mut Session> {
+pub fn pick<'a>(
+    sessions: impl Iterator<Item = &'a mut Session>,
+    size: u64,
+    ingress: u64,
+) -> io::Result<u64> {
     pick_for(sessions, size, ingress, Kind::Sha256, None)
 }
-fn pick_for(
-    sessions: &mut [Session],
+fn pick_for<'a>(
+    sessions: impl Iterator<Item = &'a mut Session>,
     size: u64,
     ingress: u64,
     kind: Kind,
     medium: Option<Medium>,
-) -> io::Result<&mut Session> {
+) -> io::Result<u64> {
     let mut candidates = Vec::new();
-    for s in &mut *sessions {
+    for s in sessions {
         if (kind == Kind::Blake3 && !s.indexed) || medium.is_some_and(|m| m != s.node.medium) {
             continue;
         }
@@ -124,10 +134,7 @@ fn pick_for(
             },
         )
         .ok_or_else(|| io::Error::from(io::ErrorKind::StorageFull))?;
-    Ok(sessions
-        .iter_mut()
-        .find(|s| s.node.id == choice.id)
-        .unwrap())
+    Ok(choice.id)
 }
 
 fn cold(path: &Path, age: u64) -> io::Result<bool> {
@@ -269,8 +276,14 @@ pub fn cycle(
         let Some(c) = candidate else { return Ok(()) };
         c
     };
-    if !disks.iter().any(|s| s.node.medium == medium) {
-        let destinations: Vec<_> = nodes.into_iter().filter(|t| t.medium == medium).collect();
+    if !disks
+        .iter()
+        .any(|s| s.node.medium == medium && !s.draining())
+    {
+        let destinations: Vec<_> = nodes
+            .into_iter()
+            .filter(|t| t.medium == medium && !t.draining)
+            .collect();
         disks.extend(available(&destinations, true));
     }
     let kind = Kind::parse(&old.hash)?;
@@ -279,9 +292,37 @@ pub fn cycle(
             "indexed files require a KURA4 or newer target",
         ));
     }
-    let dst = pick_for(disks, old.size, opts.ingress, kind, Some(medium))?;
-    dst.migration = true;
+    let id = pick_for(disks.iter_mut(), old.size, opts.ingress, kind, Some(medium))?;
+    let dst = disks.iter_mut().find(|s| s.node.id == id).unwrap();
     let src = old.reader(pool, sources)?;
+    relocate(
+        pool,
+        mirror,
+        active,
+        &name,
+        &old,
+        src,
+        dst,
+        Some((opts.cold, medium == Medium::Hdd)),
+    )
+}
+
+// Both tier migration and layout changes use the same durable move log.
+#[allow(clippy::too_many_arguments)]
+fn relocate(
+    pool: &str,
+    mirror: &crate::catalog::Mirror,
+    active: &Active,
+    name: &str,
+    old: &Record,
+    src: &mut Session,
+    dst: &mut Session,
+    cooling: Option<(u64, bool)>,
+) -> io::Result<()> {
+    let root = Path::new(pool);
+    check(!root.join("moving").try_exists()?, "unfinished move")?;
+    let kind = Kind::parse(&old.hash)?;
+    dst.migration = true;
     let new = Record {
         id: dst.node.id,
         key: key()?,
@@ -294,7 +335,7 @@ pub fn cycle(
         // before allowing the worker to commit, including across a lost ACK.
         let busy = active.lock().unwrap();
         check(
-            !busy.contains(&name) && record(pool, &name)? == old,
+            !busy.contains(name) && record(pool, name)? == *old,
             "migration source changed",
         )?;
         replace(
@@ -303,33 +344,311 @@ pub fn cycle(
             &format!("{name}\n{}\n{}", old.encode(), new.encode()),
             None,
         )?;
-        mirror.checkpoint(crate::catalog::Change::Move(&name))
+        mirror.checkpoint(crate::catalog::Change::Move(name))
     })?;
     dst.checked(&new.key, &old.hash, false)?;
-    let path = files.join(&name);
+    let path = root.join("files").join(name);
     {
         let busy = active.lock().unwrap();
-        if busy.contains(&name)
-            || !record(pool, &name).is_ok_and(|r| r == old)
-            || cold(&path, opts.cold)? != (medium == Medium::Hdd)
+        if busy.contains(name)
+            || !record(pool, name).is_ok_and(|r| r == *old)
+            || if let Some((age, want)) = cooling {
+                cold(&path, age)? != want
+            } else {
+                false
+            }
         {
             drop(busy);
             dst.checked(&new.key, &new.hash, true)?;
             let _busy = active.lock().unwrap();
             forget_journal(root)?;
-            return mirror.checkpoint(crate::catalog::Change::Move(&name));
+            return mirror.checkpoint(crate::catalog::Change::Move(name));
         }
         let meta = fs::metadata(&path)?;
         let times = fs::FileTimes::new()
             .set_modified(meta.modified()?)
             .set_accessed(meta.accessed()?);
         replace(root, &path, &new.encode(), Some(times))?;
-        mirror.checkpoint(crate::catalog::Change::Move(&name))?;
+        mirror.checkpoint(crate::catalog::Change::Move(name))?;
     }
     src.checked(&old.key, &old.hash, true)?;
     let _busy = active.lock().unwrap();
     forget_journal(root)?;
-    mirror.checkpoint(crate::catalog::Change::Move(&name))?;
+    mirror.checkpoint(crate::catalog::Change::Move(name))?;
     eprintln!("moved {name} {} -> {} ({} bytes)", old.id, new.id, old.size);
     Ok(())
+}
+
+// Load is attributed to Kura receipts, not other applications using the
+// filesystem. Capacity and free space come from the actual volume sessions.
+#[cfg(target_os = "linux")]
+#[derive(Default, Clone, Copy)]
+pub struct Load {
+    pub files: u64,
+    pub bytes: u64,
+    pub pending: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub fn inventory(pool: &str) -> io::Result<HashMap<u64, Load>> {
+    let mut loads = HashMap::<u64, Load>::new();
+    let root = Path::new(pool);
+    walk(&root.join("files"), "", &mut |name| {
+        let r = record(pool, name)?;
+        let v = loads.entry(r.id).or_default();
+        v.files += 1;
+        v.bytes = v.bytes.saturating_add(r.size);
+        Ok(false)
+    })?;
+    for item in fs::read_dir(root.join("pending"))? {
+        let item = item?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| io::Error::other("invalid pending name"))?;
+        if name.starts_with('.') {
+            continue;
+        }
+        let r = crate::pool::read_record(&item.path(), &name)?;
+        loads.entry(r.id).or_default().pending += 1;
+    }
+    Ok(loads)
+}
+
+// Equalize the fraction used on same-tier volumes. A whole-file move
+// must strictly shrink the gap even if it crosses the ideal midpoint.
+#[cfg(any(target_os = "linux", test))]
+fn improves(a: u64, ca: u64, b: u64, cb: u64, size: u64, percent: u64) -> bool {
+    if ca == 0 || cb == 0 || size == 0 || percent == 0 {
+        return false;
+    }
+    let (x, y) = (
+        u128::from(a) * u128::from(cb),
+        u128::from(b) * u128::from(ca),
+    );
+    let gap = x.saturating_sub(y);
+    gap > (x / 100) * u128::from(percent) + ((x % 100) * u128::from(percent)) / 100
+        && gap.saturating_mul(2)
+            > (u128::from(ca) + u128::from(cb)).saturating_mul(u128::from(size))
+}
+
+#[cfg(target_os = "linux")]
+pub struct Transfer {
+    pub name: String,
+    pub old: Record,
+    pub dst: u64,
+}
+
+// Plan a bounded group using projected byte counts. Copy one at a time
+// so a new control request can invalidate the rest between commits.
+#[cfg(target_os = "linux")]
+pub fn plan(
+    pool: &str,
+    opts: Options,
+    active: &Active,
+    disks: &mut Vec<Session>,
+    draining: bool,
+) -> io::Result<std::collections::VecDeque<Transfer>> {
+    let members = targets(pool)?;
+    let mut queue = std::collections::VecDeque::new();
+    if members.len() < 2 {
+        return Ok(queue);
+    }
+    // A two-tier pair has no same-medium load comparisons or destination
+    // ties. Avoid an extra full receipt walk on every background tick.
+    let pair = !draining && members.len() == 2 && members[0].medium != members[1].medium;
+    let mut loads = if pair {
+        HashMap::new()
+    } else {
+        inventory(pool)?
+    };
+    if draining
+        && !members
+            .iter()
+            .any(|m| m.draining && loads.get(&m.id).is_some_and(|l| l.files > 0))
+    {
+        return Ok(queue);
+    }
+    let missing: Vec<_> = members
+        .iter()
+        .filter(|t| !disks.iter().any(|s| s.node.id == t.id))
+        .cloned()
+        .collect();
+    disks.extend(available(&missing, true));
+    let mut unavailable = HashSet::new();
+    for disk in disks.iter_mut() {
+        if disk.refresh().is_err() {
+            unavailable.insert(disk.node.id);
+            disk.node.writable = false;
+        }
+    }
+    let capacity: HashMap<_, _> = disks
+        .iter()
+        .map(|d| (d.node.id, d.capacity.max(1)))
+        .collect();
+    let mut reserved = HashMap::<u64, u64>::new();
+    let mut candidates = Vec::with_capacity(disks.len());
+    let root = Path::new(pool);
+    let mut blocked = false;
+    walk(&root.join("files"), "", &mut |name| {
+        let old = record(pool, name)?;
+        let Some(src) = disks.iter().find(|s| s.node.id == old.id) else {
+            return Ok(false);
+        };
+        if pair
+            && (src.node.medium == Medium::Ssd
+                || old.size > Policy::default().small_bytes
+                || old.size >= opts.minimum)
+        {
+            return Ok(false);
+        }
+        if unavailable.contains(&old.id)
+            || src.draining() != draining
+            || (!draining && !src.node.writable)
+            || active.lock().unwrap().contains(name)
+            || root.join("pending").join(name).try_exists()?
+        {
+            return Ok(false);
+        }
+        let kind = Kind::parse(&old.hash)?;
+        candidates.clear();
+        for dst in disks.iter() {
+            if dst.node.id == old.id || dst.draining() || (kind == Kind::Blake3 && !dst.indexed) {
+                continue;
+            }
+            let mut n = dst.node_for(kind);
+            let bytes = reserved.get(&n.id).copied().unwrap_or(0);
+            n.available_bytes = n.available_bytes.saturating_sub(bytes);
+            n.write_budget_bytes = n.write_budget_bytes.saturating_sub(bytes);
+            n.daily_left = n.daily_left.saturating_sub(bytes);
+            if !draining {
+                if n.daily_left < old.size {
+                    continue;
+                }
+                if src.node.medium != n.medium {
+                    // Never promote a small file eligible for immediate cooling.
+                    if n.medium == Medium::Ssd
+                        && old.size <= Policy::default().small_bytes
+                        && old.size < opts.minimum
+                    {
+                        candidates.push(n);
+                    }
+                    continue;
+                }
+                let used = |id| loads.get(&id).map_or(0, |v| v.bytes);
+                if !improves(
+                    used(old.id),
+                    src.capacity,
+                    used(n.id),
+                    dst.capacity,
+                    old.size,
+                    opts.balance,
+                ) {
+                    continue;
+                }
+            }
+            candidates.push(n);
+        }
+        let policy = Policy::default();
+        let req = Request {
+            bytes: old.size,
+            sync: true,
+            hint: Hint::Auto,
+        };
+        let choice = if draining {
+            policy.choose(
+                candidates.iter().filter(|n| n.medium == src.node.medium),
+                0,
+                opts.ingress,
+                req,
+            )
+        } else {
+            None
+        }
+        .or_else(|| policy.choose(&candidates, 0, opts.ingress, req));
+        if let Some(preferred) = choice {
+            // Include the impact of earlier reservations in the batch.
+            // Among eligible peers of the chosen tier, fill the least
+            // occupied first. Use the normal wear/ETA choice to break ties.
+            let dst = candidates
+                .iter()
+                .filter(|n| {
+                    n.medium == preferred.medium
+                        && n.writable
+                        && n.available_bytes >= old.size
+                        && n.write_budget_bytes >= old.size
+                        && n.profile.sync_us.is_some()
+                        && (n.daily_left >= old.size || preferred.id == n.id)
+                })
+                .min_by_key(|n| {
+                    let capacity = capacity[&n.id];
+                    let projected = loads
+                        .get(&n.id)
+                        .map_or(0, |l| l.bytes)
+                        .saturating_add(old.size);
+                    (
+                        (u128::from(projected) << 48) / u128::from(capacity),
+                        n.id != preferred.id,
+                        n.id,
+                    )
+                })
+                .unwrap();
+            *reserved.entry(dst.id).or_default() += old.size;
+            let from = loads.entry(old.id).or_default();
+            from.bytes = from.bytes.saturating_sub(old.size);
+            let to = loads.entry(dst.id).or_default();
+            to.bytes = to.bytes.saturating_add(old.size);
+            queue.push_back(Transfer {
+                name: name.to_owned(),
+                old,
+                dst: dst.id,
+            });
+            return Ok(queue.len() >= 32);
+        }
+        blocked |= draining;
+        Ok(false)
+    })?;
+    check(
+        !blocked || !queue.is_empty(),
+        "drain waiting for eligible destination, free space or budget",
+    )?;
+    Ok(queue)
+}
+
+#[cfg(target_os = "linux")]
+pub fn transfer(
+    pool: &str,
+    mirror: &crate::catalog::Mirror,
+    active: &Active,
+    disks: &mut [Session],
+    sources: &mut HashMap<u64, Session>,
+    job: Transfer,
+) -> io::Result<()> {
+    let Transfer { name, old, dst } = job;
+    if active.lock().unwrap().contains(&name)
+        || !record(pool, &name).is_ok_and(|r| r == old)
+        || Path::new(pool).join("pending").join(&name).try_exists()?
+    {
+        return Ok(());
+    }
+    let dst = disks
+        .iter_mut()
+        .find(|s| s.node.id == dst && !s.draining())
+        .ok_or_else(|| io::Error::other("target removed"))?;
+    let src = old.reader(pool, sources)?;
+    relocate(pool, mirror, active, &name, &old, src, dst, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn balance_converges_without_bouncing_whole_files() {
+        assert!(improves(60, 100, 0, 100, 10, 10));
+        assert!(!improves(10, 100, 0, 100, 10, 10));
+        assert!(!improves(50, 100, 46, 100, 1, 10));
+        assert!(improves(50, 100, 50, 200, 10, 10));
+        assert!(!improves(50, 100, 100, 200, 10, 10));
+        assert!(!improves(100, 100, 0, 100, 1, 0));
+    }
 }
