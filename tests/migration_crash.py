@@ -31,8 +31,8 @@ with subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errors) as child:
             break
         child.stdin.write(command)
         child.stdin.flush()  # worker must reply READY before the payload can arrive
-        if op in ("PUT", "HPUT", "BPUT", "BHPUT", "SNAPSHOT"):
-            left = int(command.split()[3 if op == "SNAPSHOT" else 1])
+        if op in ("PUT", "HPUT", "BPUT", "BHPUT", "SNAPSHOT", "APPEND"):
+            left = int(command.split()[3 if op in ("SNAPSHOT", "APPEND") else 1])
             while left:
                 block = src.read(min(left, 65536))
                 assert block

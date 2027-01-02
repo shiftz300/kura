@@ -184,10 +184,10 @@ def disconnect(root, phase):
 
 
 @contextmanager
-def mounted(pool, directory):
+def mounted(pool, directory, *options):
     directory.mkdir(exist_ok=True)
     with tempfile.TemporaryFile() as log:
-        proc = sp.Popen([kura, "mount", pool, directory, "--interval-secs=0"], stderr=log)
+        proc = sp.Popen([kura, "mount", pool, directory, "--interval-secs=0", *options], stderr=log)
         try:
             for _ in range(200):
                 if directory.is_mount():
@@ -197,7 +197,7 @@ def mounted(pool, directory):
                     raise RuntimeError(log.read()[-500:])
                 time.sleep(.05)
             assert directory.is_mount()
-            yield
+            yield proc
         finally:
             if directory.is_mount():
                 sp.run(["fusermount3", "-u", directory], check=True, timeout=20)

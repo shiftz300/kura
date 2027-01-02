@@ -65,6 +65,11 @@ pub struct Node {
     pub available_bytes: u64,
     /// Remaining allowance for new writes, or u64::MAX for no limit.
     pub write_budget_bytes: u64,
+    /// Compare only within one medium. SSD uses capacity-normalized
+    /// committed bytes, HDD uses the number of commit groups.
+    pub write_load: u64,
+    /// Soft SSD target. Never excludes the last eligible volume.
+    pub daily_left: u64,
     pub queue_us: u64,
     pub profile: Profile,
 }
@@ -106,6 +111,59 @@ pub struct Choice {
     pub id: u64,
     pub medium: Medium,
     pub eta_us: u128,
+}
+
+// Track the fastest and least-used candidates in one pass. An unusually
+// slow or queued disk must not delay the pool just to equalize counters.
+#[derive(Default)]
+struct Candidates {
+    fast: Option<(u64, Choice)>,
+    light: Option<(u64, Choice)>,
+}
+
+impl Candidates {
+    fn add(&mut self, node: &Node, eta_us: u128) {
+        let c = Choice {
+            id: node.id,
+            medium: node.medium,
+            eta_us,
+        };
+        if self
+            .fast
+            .is_none_or(|(_, f)| (eta_us, c.id) < (f.eta_us, f.id))
+        {
+            self.fast = Some((node.write_load, c));
+        }
+        if node.queue_us == 0
+            && self
+                .light
+                .is_none_or(|(load, l)| (node.write_load, eta_us, c.id) < (load, l.eta_us, l.id))
+        {
+            self.light = Some((node.write_load, c));
+        }
+    }
+
+    fn pick(self) -> Option<Choice> {
+        let (used, fast) = self.fast?;
+        let Some((load, light)) = self.light else {
+            return Some(fast);
+        };
+        // Give a new peer a chance to replace its conservative initial
+        // sync estimate. Thereafter bound the extra latency per operation.
+        let slack = match light.medium {
+            Medium::Ssd if load == 0 => 2_000,
+            Medium::Ssd => 1_000,
+            Medium::Hdd if load < 4 => 11_000,
+            Medium::Hdd => 3_000,
+        };
+        Some(
+            if load < used && light.eta_us <= fast.eta_us + fast.eta_us / 10 + slack {
+                light
+            } else {
+                fast
+            },
+        )
+    }
 }
 
 impl Policy {
@@ -175,8 +233,9 @@ impl Policy {
             Hint::Latency => true,
             Hint::Bulk => false,
         };
-        let mut ssd = None;
-        let mut hdd = None;
+        let mut flash = Candidates::default();
+        let mut reserve = Candidates::default();
+        let mut disk = Candidates::default();
         for node in nodes {
             let rate = ingress_bytes_per_second.min(node.profile.bytes_per_second);
             if !node.writable
@@ -199,18 +258,20 @@ impl Policy {
                 + u128::from(node.profile.setup_us)
                 + (u128::from(write.bytes) * 1_000_000).div_ceil(u128::from(rate))
                 + u128::from(sync_us);
-            let best = match node.medium {
-                Medium::Ssd => &mut ssd,
-                Medium::Hdd => &mut hdd,
-            };
-            if best.is_none_or(|prev: Choice| (eta_us, node.id) < (prev.eta_us, prev.id)) {
-                *best = Some(Choice {
-                    id: node.id,
-                    medium: node.medium,
-                    eta_us,
-                });
+            match node.medium {
+                Medium::Ssd if write.bytes > node.daily_left => reserve.add(node, eta_us),
+                Medium::Ssd => flash.add(node, eta_us),
+                Medium::Hdd => disk.add(node, eta_us),
             }
         }
+        let hdd = disk.pick();
+        let ssd = flash.pick().or_else(|| {
+            if prefer_ssd || hdd.is_none() {
+                reserve.pick()
+            } else {
+                None
+            }
+        });
         match (ssd, hdd) {
             (Some(s), Some(h)) => {
                 let use_ssd = if prefer_ssd {

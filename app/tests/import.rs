@@ -793,3 +793,62 @@ fn pack_rejects_bad_limits_paths_and_duplicates_before_ready() {
     }
     assert!(!p.path("escape").exists());
 }
+
+#[test]
+fn counters_cover_grouped_writes_migration_and_ssd_only_fallback() {
+    let p = Pool::new();
+    p.configure("-@0MB", "-");
+    p.write("a", vec![1; 1000]);
+    p.write("b", vec![2; 2000]);
+    success(p.cmd(&["put", ".", "400MB/s", "a", "b"]));
+    assert!(success(p.cmd(&["wear", "."])).contains("Ssd written_MB=0.003000 commits=1"));
+    p.write("bulk", vec![3; 2_000_000]);
+    success(p.cmd(&["put", ".", "400MB/s", "bulk"]));
+    p.verify("bulk", "disk");
+    success(p.cmd(&["migrate", ".", "--min-mib=0", "--cold-secs=0"]));
+    let report = success(p.cmd(&["wear", "."]));
+    assert!(
+        report.contains("Hdd written_MB=2.001000 commits=2 migrated_MB=0.001000")
+            || report.contains("Hdd written_MB=2.002000 commits=2 migrated_MB=0.002000"),
+        "{report}"
+    );
+    fs::rename(p.path("disk"), p.path("off")).unwrap();
+    p.write("spare", vec![4; 2_000_000]);
+    success(p.cmd(&["put", "--blake3", ".", "400MB/s", "spare"]));
+    p.verify("spare", "flash");
+    assert!(success(p.cmd(&["wear", "."])).contains("Ssd written_MB=2.003000 commits=2"));
+    p.configure("1@0MB", "-");
+    p.write("limited", vec![5; 2_000_000]);
+    p.fail(&["put", ".", "400MB/s", "limited"]);
+    assert!(!p.path("flash/limited").exists());
+    fs::rename(p.path("off"), p.path("disk")).unwrap();
+    p.configure("-", "-@100MB");
+    p.fail(&["status", "."]);
+}
+
+#[test]
+fn soft_target_counts_across_commands_and_resets_by_utc_day() {
+    let p = Pool::new();
+    p.configure("-@3MB", "-");
+    // Keep the initial paths deterministic even on a slow CI filesystem.
+    let nodes = fs::read_to_string(p.path("nodes")).unwrap();
+    p.write("nodes", nodes.replace(" hdd 90 ", " hdd 1 "));
+    for name in ["first", "second", "nextday"] {
+        p.write(name, vec![1; 2_000_000]);
+    }
+    success(p.cmd(&["put", ".", "400MB/s", "first"]));
+    p.verify("first", "flash");
+    success(p.cmd(&["put", ".", "400MB/s", "second"]));
+    p.verify("second", "disk");
+    p.write(
+        &format!("stats/{}.writes", p.ssd),
+        "2000000 1 0 1 2000000\n",
+    );
+    success(p.cmd(&["put", ".", "400MB/s", "nextday"]));
+    p.verify("nextday", "flash");
+    let report = success(p.cmd(&["wear", "."]));
+    assert!(
+        report.contains("written_MB=4.000000 commits=2 migrated_MB=0.000000 today_MB=2.000000"),
+        "{report}"
+    );
+}

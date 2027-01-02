@@ -17,6 +17,7 @@ pub struct Target {
     speed: u64,
     floor: u64,
     budget: u64,
+    daily: u64,
     endpoint: Endpoint,
 }
 
@@ -126,7 +127,17 @@ pub fn targets(pool: &str) -> io::Result<Vec<Target>> {
                 root: root.into(),
             }
         };
+        let (budget, daily) = if let Some((hard, target)) = budget.split_once('@') {
+            check(medium == Medium::Ssd, "daily write target is SSD-only")?;
+            let value = target
+                .strip_suffix("MB")
+                .ok_or_else(|| io::Error::other("expected daily target in MB"))?;
+            (hard, mb(value)?)
+        } else {
+            (budget, u64::MAX)
+        };
         targets.push(Target {
+            daily,
             id,
             medium,
             catalog: Path::new(pool).to_owned(),
@@ -192,7 +203,168 @@ pub fn available(nodes: &[Target], shared: bool) -> Vec<Session> {
         .collect()
 }
 
+// Advisory coordinator counters, not SMART data. The mount and background
+// mover have different sessions but must see the same totals for a volume.
+#[derive(Default)]
+struct Usage {
+    bytes: u64,
+    estimated: u64,
+    reflinks: u64,
+    overlays: u64,
+    copies: u64,
+    commits: u64,
+    migrated: u64,
+    day: u64,
+    today: u64,
+    dirty: bool,
+    last: u64,
+}
+
+type SharedUsage = std::sync::Arc<std::sync::Mutex<Usage>>;
+
+impl Usage {
+    fn load(path: &Path) -> Self {
+        let mut usage = Self::default();
+        if let Ok(text) = fs::read_to_string(path) {
+            let values = text
+                .split_whitespace()
+                .map(str::parse::<u64>)
+                .collect::<Result<Vec<_>, _>>();
+            if let Ok([bytes, commits, migrated, day, today, extra @ ..]) = values.as_deref() {
+                usage.bytes = *bytes;
+                usage.estimated = *bytes;
+                if let [estimated, reflinks, overlays, copies] = extra {
+                    usage.estimated = *estimated;
+                    usage.reflinks = *reflinks;
+                    usage.overlays = *overlays;
+                    usage.copies = *copies;
+                }
+                usage.commits = *commits;
+                usage.migrated = *migrated;
+                usage.day = *day;
+                usage.today = *today;
+            } else {
+                eprintln!("ignoring invalid write counters {}", path.display());
+            }
+        }
+        usage.last = now();
+        usage
+    }
+
+    fn today(&self, time: u64) -> u64 {
+        if time / 86400 == self.day {
+            self.today
+        } else {
+            0
+        }
+    }
+
+    fn save(&mut self, path: &Path) {
+        if !self.dirty {
+            return;
+        }
+        let write = || -> io::Result<()> {
+            let dir = path.parent().unwrap();
+            fs::create_dir_all(dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            writeln!(
+                tmp,
+                "{} {} {} {} {} {} {} {} {}",
+                self.bytes,
+                self.commits,
+                self.migrated,
+                self.day,
+                self.today,
+                self.estimated,
+                self.reflinks,
+                self.overlays,
+                self.copies
+            )?;
+            tmp.persist(path).map_err(|e| e.error)?;
+            Ok(())
+        };
+        self.last = now();
+        match write() {
+            Ok(()) => self.dirty = false,
+            Err(e) => eprintln!("could not save write counters: {e}"),
+        }
+    }
+}
+
+impl Target {
+    fn usage_path(&self) -> PathBuf {
+        self.stats_path(Kind::Sha256).with_extension("writes")
+    }
+
+    fn usage(&self) -> SharedUsage {
+        use std::{
+            collections::HashMap,
+            sync::{Arc, LazyLock, Mutex},
+        };
+        // A kura process serves one catalog. Keep one counter per known
+        // volume, even if its connection temporarily disappears.
+        static TOTALS: LazyLock<Mutex<HashMap<PathBuf, SharedUsage>>> =
+            LazyLock::new(Mutex::default);
+        let path = self.usage_path();
+        let mut map = TOTALS.lock().unwrap();
+        map.entry(path)
+            .or_insert_with_key(|p| Arc::new(Mutex::new(Usage::load(p))))
+            .clone()
+    }
+}
+
+pub fn cow(pool: &str) -> io::Result<()> {
+    let mut ok = true;
+    for (id, result) in dial(&targets(pool)?, true) {
+        let result = result.and_then(|mut s| {
+            send(s.channel.get_mut(), "COW")?;
+            let mode = line(&mut s.channel)?;
+            check(
+                matches!(mode.as_str(), "reflink" | "overlay" | "copy"),
+                "invalid CoW response",
+            )?;
+            Ok(mode)
+        });
+        match result {
+            Ok(mode) => println!("{id} {mode}"),
+            Err(e) => {
+                ok = false;
+                eprintln!("{id} probe failed: {e}");
+            }
+        }
+    }
+    check(ok, "some CoW probes failed")
+}
+
+pub fn wear(pool: &str) -> io::Result<()> {
+    for t in targets(pool)? {
+        let u = Usage::load(&t.usage_path());
+        let today = u.today(now());
+        let limit = if t.daily == u64::MAX {
+            "-".into()
+        } else {
+            format!("{:.2}", t.daily as f64 / 1e6)
+        };
+        println!(
+            "{} {:?} written_MB={:.6} commits={} migrated_MB={:.6} today_MB={:.6} target_MB={limit} estimated_MB={:.6} reflinks={} overlays={} copies={}",
+            t.id,
+            t.medium,
+            u.bytes as f64 / 1e6,
+            u.commits,
+            u.migrated as f64 / 1e6,
+            today as f64 / 1e6,
+            u.estimated as f64 / 1e6,
+            u.reflinks,
+            u.overlays,
+            u.copies
+        );
+    }
+    Ok(())
+}
+
 pub struct Session {
+    usage: SharedUsage,
+    charged: bool,
     pub channel: Channel,
     // Close both pipes before waiting, including on a partially consumed GET.
     _reap: Option<Reap>,
@@ -339,6 +511,8 @@ impl Target {
             }),
         };
         let mut state = Session {
+            usage: self.usage(),
+            charged: false,
             channel,
             _reap: reap,
             floor: self.floor,
@@ -363,6 +537,8 @@ impl Target {
                 queue_us: 0,
                 available_bytes: 0,
                 write_budget_bytes: self.budget,
+                write_load: 0,
+                daily_left: u64::MAX,
                 profile: seed,
             },
         };
@@ -396,12 +572,51 @@ impl Target {
 
 impl Session {
     pub fn node_for(&self, kind: Kind) -> Node {
-        match kind {
-            Kind::Sha256 => self.node,
-            Kind::Blake3 => Node {
-                profile: self.b3_profile,
-                ..self.node
-            },
+        let mut n = self.node;
+        if kind == Kind::Blake3 {
+            n.profile = self.b3_profile;
+        }
+        let u = self.usage.lock().unwrap();
+        n.write_load = match n.medium {
+            Medium::Ssd => (u128::from(u.estimated) << 32)
+                .div_ceil(u128::from(self.capacity.max(1)))
+                .min(u128::from(u64::MAX)) as u64,
+            Medium::Hdd => u.commits,
+        };
+        if self.target.daily != u64::MAX {
+            n.daily_left = self.target.daily.saturating_sub(u.today(now()));
+        }
+        n
+    }
+
+    pub fn charge(&mut self, bytes: u64) {
+        self.account(bytes, bytes, "");
+    }
+
+    pub fn account(&mut self, bytes: u64, estimated: u64, method: &str) {
+        if self.node.write_budget_bytes != u64::MAX {
+            self.node.write_budget_bytes -= bytes;
+        }
+        self.charged = true;
+        let mut u = self.usage.lock().unwrap();
+        let time = now();
+        u.today = u.today(time).saturating_add(estimated);
+        u.estimated = u.estimated.saturating_add(estimated);
+        match method {
+            "reflink" => u.reflinks = u.reflinks.saturating_add(1),
+            "overlay" => u.overlays = u.overlays.saturating_add(1),
+            "copy" => u.copies = u.copies.saturating_add(1),
+            _ => {}
+        }
+        u.day = time / 86400;
+        u.bytes = u.bytes.saturating_add(bytes);
+        u.commits = u.commits.saturating_add(1);
+        if self.migration {
+            u.migrated = u.migrated.saturating_add(bytes);
+        }
+        u.dirty = true;
+        if time.saturating_sub(u.last) >= 60 {
+            u.save(&self.target.usage_path());
         }
     }
 
@@ -674,10 +889,8 @@ impl Session {
         let sync = elapsed_us(sync_start);
         self.set_free(free);
 
+        self.account(bytes, bytes, if cloned { "reflink" } else { "" });
         let node = &mut self.node;
-        if node.write_budget_bytes != u64::MAX {
-            node.write_budget_bytes -= bytes;
-        }
         // Migration timings include the source read. They do not describe
         // foreground writes, and must not overwrite the interactive profile.
         if !self.migration {
@@ -704,6 +917,9 @@ fn elapsed_us(t: Instant) -> u64 {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.charged {
+            self.usage.lock().unwrap().save(&self.target.usage_path());
+        }
         for kind in [Kind::Sha256, Kind::Blake3] {
             if self.dirty[kind as usize] {
                 self.checkpoint(kind);
@@ -729,6 +945,7 @@ impl Session {
         file: &fs::File,
         keep: u64,
         ranges: &[std::ops::Range<u64>],
+        cow: bool,
     ) -> io::Result<String> {
         use sha2::{Digest, Sha256};
         use std::os::unix::fs::FileExt;
@@ -737,17 +954,31 @@ impl Session {
             self.patch_supported && self.node.id == base.id && ranges.len() <= MAX_EXTENTS,
             "invalid patch target",
         )?;
+        let kind = self.write_kind(size);
+        let changed = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+        let extended = cow && kind == Kind::Blake3;
+        let needed = if extended && keep == size && size == base.size {
+            changed
+        } else {
+            size
+        };
+        // A commit reports free space before the old version is retired.
+        // Recheck a negative cached result instead of rejecting the next edit.
+        if !self.node.writable || needed > self.node.available_bytes {
+            self.refresh()?;
+        }
         check(
             self.node.writable
-                && size <= self.node.available_bytes
+                && needed <= self.node.available_bytes
                 && size <= self.node.write_budget_bytes,
             "patch exceeds capacity or budget",
         )?;
-        let kind = self.write_kind(size);
-        let op = if kind == Kind::Sha256 {
-            "PATCH"
+        let op = if extended {
+            format!("BCOW {changed}")
+        } else if kind == Kind::Sha256 {
+            "PATCH".into()
         } else {
-            "BPATCH"
+            "BPATCH".into()
         };
         let request = format!(
             "{op} {} {keep} {size} {} {} {} {key} {}",
@@ -778,18 +1009,28 @@ impl Session {
         }
         self.channel.get_mut().flush()?;
         expect(&mut self.channel, &hex_digest(payload))?;
+        self.commit_started = true;
         send(self.channel.get_mut(), "COMMIT")?;
         let ack = line(&mut self.channel)?;
         let (free, digest) = ack
             .strip_prefix("DONE ")
             .and_then(|s| s.split_once(' '))
             .ok_or_else(|| io::Error::other("patch commit not confirmed"))?;
+        let (digest, method) = if extended {
+            digest
+                .split_once(' ')
+                .ok_or_else(|| io::Error::other("missing patch method"))?
+        } else {
+            (digest, "")
+        };
+        let estimated = match method {
+            "reflink" | "overlay" => changed,
+            "copy" | "" => size,
+            _ => return Err(io::Error::other("invalid patch method")),
+        };
         check(Kind::parse(digest)? == kind, "invalid digest")?;
         self.set_free(number(free)?);
-        // Charge the full version conservatively: fallback copies can be physical.
-        if self.node.write_budget_bytes != u64::MAX {
-            self.node.write_budget_bytes -= size;
-        }
+        self.account(size, estimated, method);
         Ok(digest.into())
     }
 }

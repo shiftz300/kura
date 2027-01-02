@@ -82,18 +82,18 @@ impl From<&Metadata> for Stamp {
 pub struct Verified {
     key: String,
     digest: String,
-    stamp: Stamp,
+    stamps: Vec<Stamp>,
 }
 impl Verified {
-    pub fn new(key: &str, digest: &str, stamp: Stamp) -> Self {
+    pub fn new(key: &str, digest: &str, stamps: Vec<Stamp>) -> Self {
         Self {
             key: key.into(),
             digest: digest.into(),
-            stamp,
+            stamps,
         }
     }
-    pub fn matches(&self, key: &str, digest: &str, stamp: Stamp) -> bool {
-        self.key == key && self.digest == digest && self.stamp == stamp
+    pub fn matches(&self, key: &str, digest: &str, stamps: &[Stamp]) -> bool {
+        self.key == key && self.digest == digest && self.stamps == stamps
     }
 }
 
@@ -120,6 +120,29 @@ fn branch(blocks: &[ChainingValue]) -> ChainingValue {
 #[derive(Default)]
 pub struct Index(Vec<ChainingValue>);
 
+pub trait Blocks {
+    fn block(&self, data: &mut [u8], off: u64) -> io::Result<()>;
+    fn length(&self) -> io::Result<u64>;
+}
+
+impl Blocks for File {
+    fn block(&self, data: &mut [u8], off: u64) -> io::Result<()> {
+        self.read_exact_at(data, off)
+    }
+    fn length(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+}
+
+impl Blocks for crate::cow::Version {
+    fn block(&self, data: &mut [u8], off: u64) -> io::Result<()> {
+        self.read_at(data, off)
+    }
+    fn length(&self) -> io::Result<u64> {
+        Ok(self.len())
+    }
+}
+
 impl Index {
     fn eligible(size: u64) -> bool {
         size > BLOCK as u64 && size <= MAX_BLOCKS as u64 * BLOCK as u64
@@ -145,11 +168,11 @@ impl Index {
         Ok((digest, Some(index)))
     }
 
-    /// Only reuse bytes before the retained prefix, and only on an actual
-    /// filesystem clone. Growth and partial truncation change the end block.
+    /// Reuse the verified prefix of a clone or an immutable overlay base.
+    /// Growth and partial truncation change the end block.
     fn revise(
         &mut self,
-        file: &File,
+        file: &impl Blocks,
         size: u64,
         keep: u64,
         edits: &[Range<u64>],
@@ -173,7 +196,7 @@ impl Index {
                 continue;
             }
             let bytes = &mut buf[..(end - start) as usize];
-            file.read_exact_at(bytes, start)?;
+            file.block(bytes, start)?;
             *cv = subtree(start, bytes);
         }
         Ok(self.root())
@@ -182,11 +205,16 @@ impl Index {
     /// Check any base block whose digest will be replaced. An unchanged
     /// stamp alone cannot detect silent corruption in the untouched bytes
     /// of a partially edited block. Other retained blocks keep their old CV.
-    pub fn verify_changes(&self, file: &File, keep: u64, edits: &[Range<u64>]) -> io::Result<()> {
+    pub fn verify_changes(
+        &self,
+        file: &impl Blocks,
+        keep: u64,
+        edits: &[Range<u64>],
+    ) -> io::Result<()> {
         if self.0.is_empty() {
             return Ok(());
         }
-        let size = file.metadata()?.len();
+        let size = file.length()?;
         let mut buf = vec![0; BLOCK];
         let mut next = 0;
         let tail = keep - keep % BLOCK as u64..keep;
@@ -199,7 +227,7 @@ impl Index {
             for i in first..end.div_ceil(BLOCK as u64) {
                 let off = i * BLOCK as u64;
                 let data = &mut buf[..size.saturating_sub(off).min(BLOCK as u64) as usize];
-                file.read_exact_at(data, off)?;
+                file.block(data, off)?;
                 check(
                     !data.is_empty() && self.0.get(i as usize) == Some(&subtree(off, data)),
                     "changed base block",
@@ -208,6 +236,21 @@ impl Index {
             }
         }
         Ok(())
+    }
+
+    pub fn overlay(
+        mut self,
+        input: &mut crate::cow::Version,
+        kind: Kind,
+        keep: u64,
+        edits: &[Range<u64>],
+    ) -> io::Result<(String, Option<Self>)> {
+        let size = input.len();
+        if kind != Kind::Blake3 || !Self::eligible(size) {
+            return Ok((kind.stream(input, size, |_, _| Ok(()))?, None));
+        }
+        let digest = self.revise(input, size, keep, edits)?;
+        Ok((digest, Some(self)))
     }
 
     pub fn finish(

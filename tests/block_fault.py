@@ -19,9 +19,11 @@ def admin(*args):
 
 
 @contextmanager
-def device(root):
+def device(root, filesystem="ext4"):
+    if filesystem not in ("ext4", "btrfs"):
+        raise ValueError("invalid test filesystem")
     name = "kurafault" + secrets.token_hex(12)
-    size = 96 << 20
+    size = (96 if filesystem == "ext4" else 256) << 20
     mount = root / name
     mount.mkdir()
     image = root / (name + ".img")
@@ -42,7 +44,7 @@ def device(root):
         if (Path("/sys/block", target.resolve().name, "dm/name").read_text().strip() != name
                 or admin("dmsetup", "table", name) != mapping):
             raise RuntimeError("unexpected device mapping")
-        admin("mkfs.ext4", "-q", target)
+        admin("mkfs." + filesystem, "-q", target)
         admin("mount", "-o", "nodev,nosuid", target, mount)
         stack.callback(admin, "umount", mount)
         admin("chown", str(os.getuid()), mount)
@@ -59,7 +61,7 @@ def device(root):
         yield mount / "vol", fail
 
 
-def exercise(lost):
+def exercise(lost, cow=False):
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="kura-device-") as t, ExitStack() as stack:
         root = Path(t)
         pool = root / "pool"
@@ -78,13 +80,28 @@ def exercise(lost):
         (pool / "nodes").write_text("".join(rows))
         dr.run("protect", pool)
         dead, alive = f"item{lost}", f"item{1-lost}"
-        with dr.mounted(pool, mnt):
-            with (volumes[lost] / dead).open("rb") as f:
+        if cow:
+            with dr.mounted(pool, mnt, "--cow=auto"):
+                for name in (dead, alive):
+                    with (mnt / name).open("r+b", buffering=0) as f:
+                        f.seek(19)
+                        f.write(b"prior")
+                        os.fsync(f.fileno())
+            assert all((volumes[i] / (pool / f"files/item{i}").read_text().split()[3] / "base").exists()
+                       for i in range(2))
+        with dr.mounted(pool, mnt, *(["--cow=auto"] if cow else [])):
+            physical = volumes[lost] / dead
+            if cow:
+                physical = volumes[lost] / (pool / "files" / dead).read_text().split()[3] / "base"
+            with physical.open("rb") as f:
                 os.fsync(f.fileno())
                 os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
             devices[lost][1]()
             dr.fails((mnt / dead).read_bytes)
-            assert (mnt / alive).read_bytes() == (root / alive).read_bytes()
+            expected = bytearray((root / alive).read_bytes())
+            if cow:
+                expected[19:24] = b"prior"
+            assert (mnt / alive).read_bytes() == expected
             for i in range(3):
                 name = f"new{i}"
                 (mnt / name).write_bytes(b"survives" * 1024)
@@ -98,7 +115,6 @@ def exercise(lost):
             dr.fails(lambda: (mnt / dead).write_bytes(b"overwrite"))
         restored = root / "recovered"
         dr.run("restore", restored, "--local", volumes[1-lost])
-        expected = bytearray((root / alive).read_bytes())
         expected[200:207] = b"changed"
         dr.run("get", restored, alive, root / "verified")
         assert (root / "verified").read_bytes() == expected

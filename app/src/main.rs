@@ -5,6 +5,8 @@
 mod catalog;
 #[cfg(unix)]
 mod checksum;
+#[cfg(unix)]
+mod cow;
 mod fetch;
 #[cfg(unix)]
 mod migration;
@@ -32,10 +34,10 @@ fn help() {
     );
     #[cfg(unix)]
     println!(
-        "  kura init NEW_VOLUME\n  kura identity NEW_DIR\n  kura listen VOLUME IP:PORT IDENTITY CLIENT_CERT\n  kura status|list|audit POOL\n  kura protect POOL [--degraded]\n  kura restore NEW_POOL NODES_FILE\n  kura restore NEW_POOL --local VOLUME...\n  kura put [--blake3] POOL RATE FILE...  (e.g. 90MB/s)\n  kura get POOL NAME NEW_DEST [NAME NEW_DEST ...]\n  kura recover POOL NAME\n  kura migrate POOL [options]"
+        "  kura init NEW_VOLUME\n  kura identity NEW_DIR\n  kura listen VOLUME IP:PORT IDENTITY CLIENT_CERT\n  kura status|list|audit|wear|cow POOL\n  kura protect POOL [--degraded]\n  kura restore NEW_POOL NODES_FILE\n  kura restore NEW_POOL --local VOLUME...\n  kura put [--blake3] POOL RATE FILE...  (e.g. 90MB/s)\n  kura get POOL NAME NEW_DEST [NAME NEW_DEST ...]\n  kura clone POOL SOURCE NEW_NAME\n  kura recover POOL NAME\n  kura migrate POOL [options]"
     );
     #[cfg(target_os = "linux")]
-    println!("  kura mount POOL DIRECTORY [options] [--promote-mib=N]");
+    println!("  kura mount POOL DIRECTORY [options] [--promote-mib=N] [--cow=auto]");
     #[cfg(unix)]
     println!("  --cold-secs=N --min-mib=N --interval-secs=N --ingress-mb=N (MB/s)");
 }
@@ -86,6 +88,8 @@ fn main() -> io::Result<()> {
                 [op, p, flag] if op == "protect" && flag == "--degraded" => {
                     catalog::protect(p, true)
                 }
+                [op, p] if op == "cow" => session::cow(p),
+                [op, p] if op == "wear" => session::wear(p),
                 [op, p] if op == "audit" => catalog::audit(p),
                 [op, p, sources @ ..] if op == "restore" => catalog::restore(p, sources),
                 [op, p] if op == "list" => pool::list(p),
@@ -101,6 +105,7 @@ fn main() -> io::Result<()> {
                     pool::put(p, rate, files, checksum::Kind::Sha256)
                 }
                 [op, p, pairs @ ..] if op == "get" => pool::get(p, pairs),
+                [op, p, source, name] if op == "clone" => pool::clone_file(p, source, name),
                 [op, p, name] if op == "recover" => pool::recover(p, name),
                 _ => Err(io::Error::other(
                     "invalid command or arguments, see kura --help",

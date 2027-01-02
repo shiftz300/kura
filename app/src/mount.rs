@@ -702,6 +702,7 @@ impl State {
             .iter()
             .filter(|s| s.indexed && s.node.medium == Medium::Ssd)
             .map(|s| s.node_for(s.write_kind(next.size)))
+            .filter(|n| n.daily_left >= next.size)
             .collect();
         let request = Placement {
             bytes: next.size,
@@ -744,9 +745,10 @@ impl State {
                 .iter_mut()
                 .find(|s| s.node.id == r.id)
                 .ok_or_else(|| err(libc::EHOSTDOWN))?;
-            let hash = if let Some(delta) = &h.delta {
+            dst.commit_started = false;
+            let result = if let Some(delta) = &h.delta {
                 let started = Instant::now();
-                let hash = dst.patch(r, &key, &file, delta.keep, &delta.ranges)?;
+                let result = dst.patch(r, &key, &file, delta.keep, &delta.ranges, self.opts.cow);
                 if dst.node.medium == Medium::Hdd
                     && size >= MIB
                     && size <= self.opts.promote
@@ -756,16 +758,22 @@ impl State {
                 {
                     slow_patch = Some(started.elapsed());
                 }
-                hash
+                result
             } else {
-                let (hash, ..) =
-                    dst.upload(&key, size, file, dst.write_kind(size), stage_name, |_| {
-                        Ok(())
-                    })?;
-                dst.checked(&key, &hash, false)?;
-                hash
+                dst.upload(&key, size, file, dst.write_kind(size), stage_name, |_| {
+                    Ok(())
+                })
+                .and_then(|(hash, ..)| {
+                    dst.checked(&key, &hash, false)?;
+                    Ok(hash)
+                })
             };
-            (r.id, hash)
+            if dst.commit_started && result.is_err() {
+                // A kernel flush after a lost ACK must not publish another key.
+                self.open.get_mut(name).unwrap().uncertain = true;
+                eprintln!("unconfirmed edit {name} on {} key {key}", r.id);
+            }
+            (r.id, result?)
         } else {
             check(!path.try_exists()?, "new file conflict")?;
             // Retry only a new file whose worker could never have received
@@ -821,7 +829,7 @@ impl State {
         h.base = Some(next);
         h.uncertain = false;
         h.dirty = false;
-        self.mirror.checkpoint(&self.pool)?;
+        self.mirror.checkpoint(crate::catalog::Change::Path(name))?;
         if let Some(r) = old {
             self.retire(&r);
         }
@@ -894,8 +902,8 @@ impl State {
         if let Some(ino) = self.ids.remove(name) {
             self.paths.remove(&ino);
         }
+        self.mirror.checkpoint(crate::catalog::Change::Path(name))?;
         drop(active);
-        self.mirror.checkpoint(&self.pool)?;
         if let Some(r) = stale {
             self.retire(&r)
         }
@@ -966,8 +974,9 @@ impl State {
         }
         sync_parent(&dst)?;
         sync_parent(&src)?;
+        self.mirror
+            .checkpoint(crate::catalog::Change::Rename(from, to))?;
         drop(active);
-        self.mirror.checkpoint(&self.pool)?;
         if let Some(r) = prior {
             self.retire(&r)
         }
@@ -1151,9 +1160,11 @@ impl Filesystem for Mount {
             let p = s.child(parent, name)?;
             s.vacant(&p)?;
             let path = s.root.join(&p);
+            let active = s.active.lock().unwrap();
             fs::create_dir(&path)?;
             sync_parent(&path)?;
-            s.mirror.checkpoint(&s.pool)?;
+            s.mirror.checkpoint(crate::catalog::Change::Path(&p))?;
+            drop(active);
             s.lookup(p)
         })();
         match result {

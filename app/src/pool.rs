@@ -333,9 +333,7 @@ fn import_group(
             .ok_or_else(|| io::Error::other("batch commit not confirmed"))?,
     )?);
     let sync = elapsed_us(sync_start);
-    if session.node.write_budget_bytes != u64::MAX {
-        session.node.write_budget_bytes -= bytes;
-    }
+    session.charge(bytes);
     // Per-file telemetry cannot be inferred from a shared exchange.
     // Display amortized costs and keep the single-write profile independent.
     let names: Vec<_> = hashes.iter().map(|(name, _, _)| *name).collect();
@@ -347,7 +345,7 @@ fn import_group(
     Ok(())
 }
 
-fn basename(path: &str) -> io::Result<&str> {
+pub fn basename(path: &str) -> io::Result<&str> {
     let name = Path::new(path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -700,6 +698,9 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
                     ssd_bytes += u128::from(bytes);
                 }
                 nodes[i].available_bytes -= bytes;
+                if nodes[i].daily_left != u64::MAX {
+                    nodes[i].daily_left = nodes[i].daily_left.saturating_sub(bytes);
+                }
                 if nodes[i].write_budget_bytes != u64::MAX {
                     nodes[i].write_budget_bytes -= bytes;
                 }
@@ -767,7 +768,7 @@ pub fn put(pool: &str, rate: &str, files: &[String], kind: Kind) -> io::Result<(
         failed.map_or(Ok(()), Err)
     });
     drop(idle);
-    let checkpoint = mirror.checkpoint(pool);
+    let checkpoint = mirror.checkpoint(crate::catalog::Change::Batch(files));
     result?;
     checkpoint?;
     if io::stdout().is_terminal()
@@ -1169,6 +1170,58 @@ fn export_in_order(
     Ok(())
 }
 
+// A clone is published like an import. A missing final ACK leaves a
+// recoverable receipt, never a second request to another volume.
+pub fn clone_file(pool: &str, source: &str, name: &str) -> io::Result<()> {
+    name_ok(name)?;
+    let _lock = lock(pool)?;
+    let root = Path::new(pool);
+    let pending = root.join("pending");
+    check(
+        !root.join("files").join(name).try_exists()? && !pending.join(name).try_exists()?,
+        "clone destination exists",
+    )?;
+    let mirror = crate::catalog::Mirror::open(pool)?;
+    let original = record(pool, source)?;
+    let mut session = original.session(pool)?;
+    check(
+        session.node.writable && original.size <= session.node.write_budget_bytes,
+        "clone exceeds session budget",
+    )?;
+    let cloned = Record {
+        key: crate::migration::key()?,
+        ..original.clone()
+    };
+    send(
+        session.channel.get_mut(),
+        &format!(
+            "CLONE {} {} {} {} {}",
+            session.floor, original.size, original.hash, cloned.key, original.key
+        ),
+    )?;
+    let ready = line(&mut session.channel)?;
+    let method = match ready.as_str() {
+        "READY reflink" => "reflink",
+        "READY link" => "link",
+        _ => return Err(io::Error::other("clone unavailable")),
+    };
+    let mut receipt = tempfile::NamedTempFile::new_in(&pending)?;
+    writeln!(receipt, "{}", cloned.encode())?;
+    receipt.as_file().sync_all()?;
+    receipt
+        .persist_noclobber(pending.join(name))
+        .map_err(|e| e.error)?;
+    File::open(&pending)?.sync_all()?;
+    mirror.checkpoint(crate::catalog::Change::Recover(name))?;
+    send(session.channel.get_mut(), "COMMIT")?;
+    expect(&mut session.channel, "DONE")?;
+    session.account(cloned.size, 0, method);
+    publish(root, &[name])?;
+    mirror.checkpoint(crate::catalog::Change::Recover(name))?;
+    println!("cloned {name} on {} via {method}", cloned.id);
+    Ok(())
+}
+
 pub fn recover(pool: &str, name: &str) -> io::Result<()> {
     let _lock = lock(pool)?;
     let mirror = crate::catalog::Mirror::open(pool)?;
@@ -1180,7 +1233,7 @@ pub fn recover(pool: &str, name: &str) -> io::Result<()> {
     r.session(pool)?
         .fetch(&r.key, r.size, &r.hash, io::sink(), true)?;
     publish(Path::new(pool), &[name])?;
-    mirror.checkpoint(pool)
+    mirror.checkpoint(crate::catalog::Change::Recover(name))
 }
 
 #[cfg(test)]
@@ -1197,6 +1250,8 @@ mod scheduling {
                 sync_us: Some(0),
             },
             writable: true,
+            write_load: 0,
+            daily_left: u64::MAX,
             expires_ms: u64::MAX,
             available_bytes: 512 * MIB,
             write_budget_bytes: u64::MAX,

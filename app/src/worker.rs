@@ -1,5 +1,6 @@
 use crate::{
     checksum::{Cache, Index, Kind, Stamp, Verified},
+    cow::Version,
     wire::*,
 };
 use kura_backend::{Access, Backend, Request, file::FileDevice};
@@ -76,6 +77,7 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
         &format!("{VERSION} {id} {} {capacity}", free(&dir)?),
     )?;
     let mut cache = Cache::default();
+    let mut replica = crate::catalog::Replica::default();
     while !input.fill_buf()?.is_empty() {
         // This permission only covers the immediate post-patch cleanup.
         let previous = cache.retire.take();
@@ -86,14 +88,36 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
         if !reserved
             && !matches!(
                 request.split(' ').next(),
-                Some("CATINFO" | "CATALOG" | "STAT" | "GET" | "READ" | "CHECK" | "RECOVER")
+                Some(
+                    "LOGINFO"
+                        | "HISTORY"
+                        | "CATINFO"
+                        | "CATALOG"
+                        | "STAT"
+                        | "GET"
+                        | "READ"
+                        | "CHECK"
+                        | "RECOVER"
+                )
             )
         {
             dir.try_lock_shared().map_err(io::Error::other)?;
             reserved = true;
         }
-        if request == "CATINFO" || request == "CATALOG" || request.starts_with("SNAPSHOT ") {
-            crate::catalog::serve(&dir, &mut input, &request)?;
+        if matches!(
+            request.split(' ').next(),
+            Some("LOGINFO" | "HISTORY" | "CATINFO" | "CATALOG" | "SNAPSHOT" | "APPEND")
+        ) {
+            replica.serve(&dir, &mut input, &request)?;
+        } else if let Some(args) = request.strip_prefix("CLONE ") {
+            let (floor, args) = args
+                .split_once(' ')
+                .ok_or_else(|| io::Error::other("missing clone reserve"))?;
+            check(free(&dir)? > number(floor)?, "insufficient space for clone")?;
+            crate::cow::clone_version(&dir, &mut input, args)?;
+        } else if request == "COW" {
+            let method = crate::cow::probe()?;
+            send(input.get_mut(), method)?;
         } else if request == "STAT" {
             send(input.get_mut(), &free(&dir)?.to_string())?;
         } else if let Some(args) = request.strip_prefix("READ ") {
@@ -110,9 +134,7 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
             header.copy_from_slice(HEADER);
             // A failed range has emitted no payload. Fail this request only,
             // keeping the volume session aligned for other open files.
-            if let Err(e) = regular(name)
-                .and_then(|file| std::os::unix::fs::FileExt::read_exact_at(&file, data, offset))
-            {
+            if let Err(e) = Version::open(name).and_then(|v| v.read_at(data, offset)) {
                 eprintln!("read {name}: {e}");
                 send(input.get_mut(), "ERROR")?;
                 continue;
@@ -129,22 +151,21 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
                 send(input.get_mut(), "OK")?;
                 continue;
             }
-            let verified = regular(name).and_then(|file| {
-                let meta = file.metadata()?;
-                if retire && previous.is_some_and(|v| v.matches(name, expected, Stamp::from(&meta)))
-                {
-                    return Ok(true);
+            let verified = Version::open(name).and_then(|mut v| {
+                let size = v.len();
+                let stamps = v.stamps()?;
+                if !(retire && previous.is_some_and(|p| p.matches(name, expected, &stamps))) {
+                    let digest = Kind::parse(expected)?.stream(&mut v, size, |_, _| Ok(()))?;
+                    check(digest == expected, "version checksum mismatch")?;
                 }
-                let digest = Kind::parse(expected)?.stream(&file, meta.len(), |_, _| Ok(()))?;
-                Ok(digest == expected)
+                Ok(v)
             });
-            if !matches!(verified, Ok(true)) {
+            let Ok(version) = verified else {
                 send(input.get_mut(), "ERROR")?;
                 continue;
-            }
+            };
             if retire {
-                fs::remove_file(name)?;
-                dir.sync_all()?;
+                version.retire(name, &dir)?;
             }
             send(input.get_mut(), "OK")?;
         } else if let Some(args) = request
@@ -156,19 +177,19 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
                 .ok_or_else(|| io::Error::other("missing file length"))?;
             let expected = number(length)?;
             name_ok(name)?;
-            let Ok(file) = regular(name) else {
+            let Ok(file) = Version::open(name) else {
                 send(input.get_mut(), "ERROR")?;
                 continue;
             };
             // Reject a stale length before sending any bytes. Otherwise a
             // failed edit leaves binary payload in the next reply header.
-            let size = file.metadata()?.len();
+            let size = file.len();
             if size != expected {
                 send(input.get_mut(), "ERROR")?;
                 continue;
             }
             if request.starts_with("RECOVER ") {
-                file.sync_all()?;
+                file.sync()?;
                 dir.sync_all()?;
             }
             send(input.get_mut(), &format!("DATA {size}"))?;
@@ -185,13 +206,22 @@ pub fn handle(id: &str, shared: bool, mut input: Channel, staging: Option<File>)
         } else if let Some(args) = request
             .strip_prefix("PATCH ")
             .or_else(|| request.strip_prefix("BPATCH "))
+            .or_else(|| request.strip_prefix("BCOW "))
         {
             let kind = if request.starts_with('B') {
                 Kind::Blake3
             } else {
                 Kind::Sha256
             };
-            patch(&dir, &mut input, args, kind, &mut cache)?;
+            let (changed, args) = if request.starts_with("BCOW ") {
+                let (n, args) = args
+                    .split_once(' ')
+                    .ok_or_else(|| io::Error::other("missing patch length"))?;
+                (Some(number(n)?), args)
+            } else {
+                (None, args)
+            };
+            patch(&dir, &mut input, args, kind, &mut cache, changed)?;
         } else if let Some(args) = request.strip_prefix("PACK ") {
             receive_pack(&dir, &mut input, args)?;
         } else if let Some(args) = request
@@ -464,21 +494,9 @@ fn receive(
     dir.sync_all()?;
     if let Some(index) = index {
         let stamp = Stamp::from(&published.metadata()?);
-        cache.current = Some((Verified::new(name, &hash, stamp), index));
+        cache.current = Some((Verified::new(name, &hash, vec![stamp]), index));
     }
     send(input.get_mut(), &format!("DONE {}", free(dir)?))
-}
-
-fn regular(name: &str) -> io::Result<File> {
-    name_ok(name)?;
-    check(
-        fs::symlink_metadata(name)?.is_file(),
-        "expected regular file",
-    )?;
-    File::options()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(name)
 }
 
 /// Prepare an unpublished copy on the original volume. Verify the base even
@@ -489,6 +507,7 @@ fn patch(
     args: &str,
     kind: Kind,
     cache: &mut Cache,
+    changed: Option<u64>,
 ) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     let mut parts = args.splitn(8, ' ');
@@ -512,32 +531,61 @@ fn patch(
         "invalid patch limits",
     )?;
     let mut prepare = || -> io::Result<_> {
-        let file = regular(source)?;
-        let meta = file.metadata()?;
-        check(meta.len() == base_len, "stale base size")?;
-        let stamp = Stamp::from(&meta);
+        let mut file = Version::open(source)?;
+        check(file.len() == base_len, "stale base size")?;
         let base_kind = Kind::parse(expected)?;
         check(!Path::new(key).try_exists()?, "key exists")?;
         let space = free(dir)?;
-        check(space > floor && size <= space - floor, "insufficient space")?;
+        let needed = if keep == size && size == base_len {
+            changed.unwrap_or(size)
+        } else {
+            size
+        };
+        check(
+            space > floor && needed <= space - floor,
+            "insufficient space",
+        )?;
         let tmp = tempfile::Builder::new()
             .prefix(".kura-stage-")
             .tempfile_in(".")?;
-        #[cfg(target_os = "linux")]
-        let cloned = rustix::fs::ioctl_ficlone(tmp.as_file(), &file).is_ok();
-        #[cfg(not(target_os = "linux"))]
-        let cloned = false;
+        let cloned = file.plain() && crate::cow::reflink(tmp.as_file(), &file.base)?;
+        let overlay = if !cloned
+            && keep == size
+            && size == base_len
+            && size >= MIB
+            && let Some(bytes) = changed
+        {
+            file.stage(source, key, count, bytes)?
+        } else {
+            None
+        };
+        if !cloned && overlay.is_none() {
+            check(size <= space - floor, "insufficient space for full copy")?;
+        }
+        // Creating a hard link updates ctime. Take the verification stamps
+        // after linking, then verify all input before accepting the patch.
+        let stamps = file.stamps()?;
+
         let index = if cloned {
             match cache.current.take() {
-                Some((verified, index)) if verified.matches(source, expected, stamp) => Some(index),
+                Some((verified, index)) if verified.matches(source, expected, &stamps) => {
+                    Some(index)
+                }
                 _ => {
-                    let (hash, index) = Index::scan(&file, base_len, base_kind)?;
+                    let (hash, index) = Index::scan(&file.base, base_len, base_kind)?;
                     check(hash == expected, "stale base digest")?;
                     index
                 }
             }
+        } else if overlay.is_some() {
+            // One complete verification per update, then reuse untouched
+            // blocks for publication. Hard-link counts change at retirement,
+            // so the next patch will revalidate its own immutable input.
+            let (hash, index) = Index::default().overlay(&mut file, base_kind, 0, &[])?;
+            check(hash == expected, "stale overlay digest")?;
+            index
         } else {
-            let hash = base_kind.stream(&file, base_len, |offset, b| {
+            let hash = base_kind.stream(&mut file, base_len, |offset, b| {
                 if offset < keep {
                     let n = (keep - offset).min(b.len() as u64) as usize;
                     tmp.as_file().write_all_at(&b[..n], offset)?;
@@ -547,20 +595,15 @@ fn patch(
             check(hash == expected, "stale base digest")?;
             None
         };
-        check(
-            Stamp::from(&file.metadata()?) == stamp,
-            "source changed during patch",
-        )?;
+        check(file.stamps()? == stamps, "source changed during patch")?;
         // Truncate before growing back: discarded bytes must remain zero.
-        tmp.as_file().set_len(keep)?;
-        tmp.as_file().set_len(size)?;
-        Ok((
-            tmp,
-            index.unwrap_or_default(),
-            Verified::new(source, expected, stamp),
-        ))
+        if overlay.is_none() {
+            tmp.as_file().set_len(keep)?;
+            tmp.as_file().set_len(size)?;
+        }
+        Ok((tmp, index.unwrap_or_default(), stamps, cloned, overlay))
     };
-    let (tmp, index, base) = match prepare() {
+    let (tmp, index, stamps, cloned, mut overlay) = match prepare() {
         Ok(f) => f,
         Err(e) => {
             eprintln!("patch {source}: {e}");
@@ -569,7 +612,9 @@ fn patch(
     };
     send(input.get_mut(), "READY")?;
     let mut edits = Vec::with_capacity(count as usize);
+    let out = overlay.as_ref().map_or(tmp.as_file(), |o| &o.data);
     let mut previous = 0;
+    let mut total = 0;
     let mut payload = Sha256::new();
     let mut buf = vec![0; BLOCK];
     for _ in 0..count {
@@ -582,33 +627,59 @@ fn patch(
             pos >= previous && pos < end && end <= size,
             "invalid patch range",
         )?;
+        total += end - pos;
+        check(changed.is_none_or(|n| total <= n), "oversized change")?;
         edits.push(pos..end);
         while pos < end {
             let n = (end - pos).min(BLOCK as u64) as usize;
             input.read_exact(&mut buf[..n])?;
             payload.update(&buf[..n]);
-            tmp.as_file().write_all_at(&buf[..n], pos)?;
+            out.write_all_at(&buf[..n], pos)?;
             pos += n as u64;
         }
         previous = end;
     }
     drop(buf);
-    if let Err(e) = index.verify_changes(&regular(source)?, keep, &edits) {
+    check(
+        changed.is_none_or(|n| total == n),
+        "incorrect change length",
+    )?;
+    if let Err(e) = index.verify_changes(&Version::open(source)?, keep, &edits) {
         eprintln!("patch {source}: {e}");
         return send(input.get_mut(), "ERROR");
     }
     send(input.get_mut(), &hex_digest(payload))?;
     expect(input, "COMMIT")?;
-    tmp.as_file().sync_all()?;
-    let (digest, next) = index.finish(&tmp.reopen()?, size, keep, &edits, kind)?;
+    let (digest, next, method) = if let Some(layer) = overlay.as_mut() {
+        let mut version = layer.finish(&edits)?;
+        let (digest, _) = index.overlay(&mut version, kind, keep, &edits)?;
+        (digest, None, "overlay")
+    } else {
+        tmp.as_file().sync_all()?;
+        let (digest, next) = index.finish(&tmp.reopen()?, size, keep, &edits, kind)?;
+        (digest, next, if cloned { "reflink" } else { "copy" })
+    };
     check(
-        base.matches(source, expected, Stamp::from(&regular(source)?.metadata()?)),
+        Version::open(source)?.stamps()? == stamps,
         "source changed before patch publish",
     )?;
-    let published = tmp.persist_noclobber(key).map_err(|e| e.error)?;
+    if changed.is_some() {
+        check(free(dir)? >= floor, "patch would exceed space reserve")?;
+    }
+    if let Some(layer) = overlay {
+        layer.publish(key)?;
+        cache.current = None;
+    } else {
+        let published = tmp.persist_noclobber(key).map_err(|e| e.error)?;
+        let stamp = Stamp::from(&published.metadata()?);
+        cache.current = next.map(|i| (Verified::new(key, &digest, vec![stamp]), i));
+    }
     dir.sync_all()?;
-    let stamp = Stamp::from(&published.metadata()?);
-    cache.current = next.map(|i| (Verified::new(key, &digest, stamp), i));
-    cache.retire = Some(base);
-    send(input.get_mut(), &format!("DONE {} {digest}", free(dir)?))
+    cache.retire = Some(Verified::new(source, expected, stamps));
+    let mut ack = format!("DONE {} {digest}", free(dir)?);
+    if changed.is_some() {
+        ack.push(' ');
+        ack.push_str(method);
+    }
+    send(input.get_mut(), &ack)
 }

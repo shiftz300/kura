@@ -16,6 +16,8 @@ fn pool() -> [Node; 2] {
         id: 1,
         medium: Medium::Ssd,
         writable: true,
+        write_load: 0,
+        daily_left: u64::MAX,
         expires_ms: 100,
         available_bytes: u64::MAX,
         write_budget_bytes: u64::MAX,
@@ -214,4 +216,50 @@ fn batch_uses_backlog_to_keep_slow_sync_off_the_critical_path() {
     assert_eq!(pick(&nodes, SMALL, 0), 2);
     nodes[1].writable = false;
     assert_eq!(policy.choose_batch(&nodes, 99, SMALL, 0), None);
+}
+
+#[test]
+fn same_medium_balancing_respects_latency_and_queue() {
+    for mut busy in pool() {
+        busy.write_load = 100;
+        let mut light = Node {
+            id: 3,
+            write_load: 10,
+            ..busy
+        };
+        light.profile.setup_us += 450;
+        assert_eq!(choose(&[busy, light], SMALL).unwrap().id, light.id);
+        assert_eq!(choose(&[light, busy], SMALL).unwrap().id, light.id);
+        light.queue_us = 1;
+        assert_eq!(choose(&[busy, light], SMALL).unwrap().id, busy.id);
+        light.queue_us = 0;
+        light.profile.setup_us += 40_000;
+        assert_eq!(choose(&[busy, light], SMALL).unwrap().id, busy.id);
+    }
+}
+
+#[test]
+fn ssd_daily_target_yields_bulk_but_never_disables_the_last_disk() {
+    let mut nodes = pool();
+    let choose = |nodes: &[Node], req| {
+        Policy::default()
+            .choose(nodes, 99, 400 * MIB, req)
+            .map(|c| c.id)
+    };
+    nodes[0].daily_left = LARGE.bytes;
+    assert_eq!(choose(&nodes, LARGE), Some(1));
+    nodes[0].daily_left -= 1;
+    assert_eq!(choose(&nodes, LARGE), Some(2));
+    nodes[0].daily_left = 0;
+    assert_eq!(choose(&nodes, SMALL), Some(1));
+    let second = Node {
+        id: 3,
+        daily_left: LARGE.bytes,
+        ..nodes[0]
+    };
+    assert_eq!(choose(&[nodes[0], second], SMALL), Some(3));
+    nodes[1].writable = false;
+    assert_eq!(choose(&nodes, LARGE), Some(1));
+    nodes[0].write_budget_bytes = 0;
+    assert_eq!(choose(&nodes, LARGE), None);
 }

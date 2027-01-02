@@ -22,6 +22,7 @@ pub struct Options {
     pub cold: u64,
     pub minimum: u64,
     pub promote: u64,
+    pub cow: bool,
 }
 
 impl Options {
@@ -32,9 +33,11 @@ impl Options {
             cold: 86400,
             minimum: 64 * MIB,
             promote: 0,
+            cow: false,
         };
         for a in args {
             match a.split_once('=') {
+                Some(("--cow", "auto")) => o.cow = true,
                 Some(("--cold-secs", n)) => o.cold = number(n)?,
                 Some(("--min-mib", n)) => o.minimum = mib(n)?,
                 Some(("--promote-mib", n)) => o.promote = mib(n)?,
@@ -103,7 +106,11 @@ fn pick_for(
         } else {
             kind
         };
-        candidates.push(s.node_for(digest));
+        let node = s.node_for(digest);
+        if medium == Some(Medium::Ssd) && node.daily_left < size {
+            continue;
+        }
+        candidates.push(node);
     }
     let choice = Policy::default()
         .choose(
@@ -178,16 +185,19 @@ pub fn resume(pool: &str, mirror: &crate::catalog::Mirror) -> io::Result<()> {
     current
         .session(pool)?
         .checked(&current.key, &current.hash, false)?;
-    mirror.checkpoint(pool)?;
+    mirror.checkpoint(crate::catalog::Change::Move(&name))?;
     stale
         .session(pool)?
         .checked(&stale.key, &stale.hash, true)?;
     forget_journal(root)?;
-    mirror.checkpoint(pool)
+    mirror.checkpoint(crate::catalog::Change::Move(&name))
 }
 
 pub fn once(pool: &str, opts: Options) -> io::Result<()> {
-    check(opts.promote == 0, "promotion requires a live mount")?;
+    check(
+        opts.promote == 0 && !opts.cow,
+        "promotion and CoW options require a live mount",
+    )?;
     let _lock = lock(pool)?;
     let mirror = crate::catalog::Mirror::open(pool)?;
     resume(pool, &mirror)?;
@@ -293,8 +303,7 @@ pub fn cycle(
             &format!("{name}\n{}\n{}", old.encode(), new.encode()),
             None,
         )?;
-        drop(busy);
-        mirror.checkpoint(pool)
+        mirror.checkpoint(crate::catalog::Change::Move(&name))
     })?;
     dst.checked(&new.key, &old.hash, false)?;
     let path = files.join(&name);
@@ -306,19 +315,21 @@ pub fn cycle(
         {
             drop(busy);
             dst.checked(&new.key, &new.hash, true)?;
+            let _busy = active.lock().unwrap();
             forget_journal(root)?;
-            return mirror.checkpoint(pool);
+            return mirror.checkpoint(crate::catalog::Change::Move(&name));
         }
         let meta = fs::metadata(&path)?;
         let times = fs::FileTimes::new()
             .set_modified(meta.modified()?)
             .set_accessed(meta.accessed()?);
         replace(root, &path, &new.encode(), Some(times))?;
+        mirror.checkpoint(crate::catalog::Change::Move(&name))?;
     }
-    mirror.checkpoint(pool)?;
     src.checked(&old.key, &old.hash, true)?;
+    let _busy = active.lock().unwrap();
     forget_journal(root)?;
-    mirror.checkpoint(pool)?;
+    mirror.checkpoint(crate::catalog::Change::Move(&name))?;
     eprintln!("moved {name} {} -> {} ({} bytes)", old.id, new.id, old.size);
     Ok(())
 }

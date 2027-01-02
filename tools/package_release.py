@@ -76,8 +76,12 @@ def package(platform, output):
         prefix = ".\\" if suffix else "./"
         storage = "" if suffix else (
             "Storage pools (KURA5)\n"
-            "  Upgrade the coordinator before the volume workers. See pool.md for setup.\n"
+            "  Unmount protected pools and upgrade all participants together. See pool.md.\n"
             "  ./kura status POOL\n"
+            "  ./kura wear POOL\n"
+            "  ./kura cow POOL\n"
+            "  ./kura clone POOL SOURCE NEW_NAME  (same volume, while unmounted)\n"
+            "  See pool.md before enabling --cow=auto on a Linux mount.\n"
             "  After upgrading all workers, ./kura protect POOL copies metadata to each volume.\n"
             "  Use ./kura audit POOL to verify files. File contents have one copy.\n"
             "  ./kura put --blake3 POOL 100MB/s FILE...\n"

@@ -9,6 +9,8 @@ fn main() {
         id: 1,
         medium: Medium::Ssd,
         writable: true,
+        write_load: 0,
+        daily_left: u64::MAX,
         expires_ms: 10_000,
         available_bytes: 100 * 1024 * MIB,
         write_budget_bytes: 20 * 1024 * MIB,

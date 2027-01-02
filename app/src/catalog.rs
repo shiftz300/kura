@@ -48,12 +48,15 @@ fn open_copy() -> io::Result<File> {
     Ok(f)
 }
 
-fn digest(stamp: Stamp, data: &[u8]) -> String {
+fn hasher(stamp: Stamp) -> blake3::Hasher {
     let mut hash = blake3::Hasher::new();
     hash.update(stamp.text().as_bytes());
     hash.update(b"\n");
-    hash.update(data);
-    hash.finalize().to_hex().to_string()
+    hash
+}
+
+fn digest(stamp: Stamp, data: &[u8]) -> String {
+    hasher(stamp).update(data).finalize().to_hex().to_string()
 }
 
 fn header(line: &str) -> io::Result<(Stamp, u64, &str)> {
@@ -61,7 +64,10 @@ fn header(line: &str) -> io::Result<(Stamp, u64, &str)> {
     let hash = fields.next().unwrap_or("");
     let size = number(fields.next().unwrap_or(""))?;
     let stamp = Stamp::parse(fields.next().unwrap_or(""))?;
-    check(size <= MAX && hash.len() == 64, "invalid catalog header")?;
+    check(
+        size <= MAX_FILE && hash.len() == 64,
+        "invalid catalog header",
+    )?;
     Ok((stamp, size, hash))
 }
 
@@ -76,54 +82,264 @@ fn read_body(r: &mut impl Read, h: &str) -> io::Result<(Stamp, Vec<u8>)> {
     Ok((stamp, data))
 }
 
-// The metadata file is outside the data-key namespace. The volume marker
-// binds this session to the right disk even when a mountpoint disappears.
-pub fn serve(dir: &File, io: &mut Channel, request: &str) -> io::Result<()> {
-    if request == "CATALOG" || request == "CATINFO" {
+const MAX_LOG: usize = 4 << 20;
+const MAX_FRAMES: usize = 1024;
+// Space, 64 hexadecimal digits of the header digest, newline.
+const FRAME_SUFFIX: usize = 66;
+const MAX_FILE: u64 = MAX + MAX_LOG as u64 + 512;
+
+struct History<'a> {
+    stamp: Stamp,
+    base: &'a [u8],
+    changes: Vec<&'a [u8]>,
+    valid: usize,
+}
+
+// The original snapshot is a valid zero-entry journal. A short final
+// write has no commit. Never skip a complete corrupt frame or a gap.
+fn history(data: &[u8]) -> io::Result<History<'_>> {
+    let mut rest = data;
+    let h = line(&mut rest)?;
+    let (stamp, size, hash) = header(&h)?;
+    check(
+        size <= MAX && rest.len() >= size as usize,
+        "short or oversized catalog snapshot",
+    )?;
+    let (base, tail) = rest.split_at(size as usize);
+    check(digest(stamp, base) == hash, "catalog checksum mismatch")?;
+    frames(stamp, base, tail, data.len())
+}
+
+fn frames<'a>(
+    mut stamp: Stamp,
+    base: &'a [u8],
+    tail: &'a [u8],
+    total: usize,
+) -> io::Result<History<'a>> {
+    check(tail.len() <= MAX_LOG, "oversized catalog journal")?;
+    let mut rest = tail;
+    let mut changes = Vec::new();
+    while !rest.is_empty() {
+        let mut next = rest;
+        if !rest[..rest.len().min(512)].contains(&b'\n') {
+            check(
+                rest.len() < 512 && (b"APPEND ".starts_with(rest) || rest.starts_with(b"APPEND ")),
+                "invalid journal tail",
+            )?;
+            break;
+        }
+        // Protect the length separately. A flipped size in a complete
+        // header must not make later committed entries look truncated.
+        let h = line(&mut next)?;
+        let (h, checksum) = h
+            .rsplit_once(' ')
+            .ok_or_else(|| io::Error::other("missing journal header checksum"))?;
+        check(
+            blake3::hash(h.as_bytes()).to_hex().as_str() == checksum,
+            "journal header checksum mismatch",
+        )?;
+        let (s, size, hash) = header(
+            h.strip_prefix("APPEND ")
+                .ok_or_else(|| io::Error::other("bad journal frame"))?,
+        )?;
+        check(
+            s.pool == stamp.pool && stamp.seq.checked_add(1) == Some(s.seq),
+            "catalog journal gap",
+        )?;
+        check(
+            size > 0 && size <= MAX_LOG as u64 && changes.len() < MAX_FRAMES,
+            "invalid journal size",
+        )?;
+        if next.len() < size as usize {
+            break;
+        }
+        let (body, remaining) = next.split_at(size as usize);
+        check(digest(s, body) == hash, "journal checksum mismatch")?;
+        changes.push(body);
+        stamp = s;
+        rest = remaining;
+    }
+    Ok(History {
+        stamp,
+        base,
+        changes,
+        valid: total - rest.len(),
+    })
+}
+
+#[derive(Default)]
+pub struct Replica {
+    // One session may append many changes without rereading the snapshot.
+    last: Option<(Stamp, std::fs::Metadata, usize, usize)>,
+}
+
+fn load(file: &File) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut data)?;
+    check(data.len() as u64 <= MAX_FILE, "catalog too large")?;
+    Ok(data)
+}
+
+// A new metadata session checks the snapshot once, streaming it through
+// the digest. Only the bounded journal needs to be buffered for LOGINFO.
+fn inspect(file: &File) -> io::Result<(Stamp, usize, usize)> {
+    let mut input = io::BufReader::new(file);
+    let h = line(&mut input)?;
+    let (stamp, size, hash) = header(&h)?;
+    check(size <= MAX, "oversized catalog snapshot")?;
+    let mut state = hasher(stamp);
+    let read = io::copy(&mut input.by_ref().take(size), &mut state)?;
+    check(
+        read == size && state.finalize().to_hex().as_str() == hash,
+        "catalog checksum mismatch",
+    )?;
+    let mut tail = Vec::new();
+    input.take(MAX_LOG as u64 + 1).read_to_end(&mut tail)?;
+    let view = frames(stamp, &[], &tail, tail.len())?;
+    // Force a new snapshot before writing past an incomplete final entry.
+    let used = if view.valid == tail.len() {
+        view.valid
+    } else {
+        MAX_LOG
+    };
+    Ok((view.stamp, view.changes.len(), used))
+}
+
+impl Replica {
+    pub fn serve(&mut self, dir: &File, io: &mut Channel, request: &str) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
         let file = match open_copy() {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return send(io.get_mut(), "NONE"),
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        check(file.metadata()?.len() <= MAX + 512, "catalog too large")?;
-        let mut reader = io::BufReader::new(file);
-        let h = line(&mut reader)?;
-        let (stamp, size, _) = header(&h)?;
-        check(
-            reader.get_ref().metadata()?.len() == h.len() as u64 + 1 + size,
-            "incomplete catalog",
-        )?;
-        if request == "CATINFO" {
-            return send(io.get_mut(), &stamp.text());
+        if matches!(request, "LOGINFO" | "HISTORY" | "CATINFO" | "CATALOG") {
+            let Some(file) = file else {
+                return send(io.get_mut(), "NONE");
+            };
+            file.try_lock_shared().map_err(io::Error::other)?;
+            if request == "LOGINFO" {
+                let (stamp, frames, bytes) = inspect(&file)?;
+                self.last = Some((stamp, file.metadata()?, frames, bytes));
+                return send(io.get_mut(), &format!("{} {frames} {bytes}", stamp.text()));
+            }
+            let data = load(&file)?;
+            let view = history(&data)?;
+            let stamp = view.stamp;
+            let exact = view.valid == data.len();
+            if request == "HISTORY" {
+                if !exact {
+                    eprintln!(
+                        "ignoring incomplete journal tail after revision {}",
+                        stamp.seq
+                    );
+                }
+                let bytes = &data[..view.valid];
+                send(
+                    io.get_mut(),
+                    &format!(
+                        "{}{} {} {}",
+                        if exact { "" } else { "PREFIX " },
+                        stamp.text(),
+                        bytes.len(),
+                        digest(stamp, bytes)
+                    ),
+                )?;
+                io.get_mut().write_all(bytes)?;
+                return io.get_mut().flush();
+            }
+            check(exact && view.changes.is_empty(), "upgrade catalog reader")?;
+            if request == "CATINFO" {
+                return send(io.get_mut(), &stamp.text());
+            }
+            io.get_mut().write_all(&data)?;
+            return io.get_mut().flush();
         }
-        send(io.get_mut(), &h)?;
-        io::copy(&mut reader, io.get_mut())?;
-        return io.get_mut().flush();
-    }
-    let h = request
-        .strip_prefix("SNAPSHOT ")
-        .ok_or_else(|| io::Error::other("invalid snapshot"))?;
-    let (stamp, _, _) = header(h)?;
-    match open_copy() {
-        Ok(file) => {
-            let old = line(&mut io::BufReader::new(file))?;
-            let prior = header(&old)?.0;
-            if prior.pool != stamp.pool || prior.seq >= stamp.seq {
+        let (op, h) = request
+            .split_once(' ')
+            .ok_or_else(|| io::Error::other("invalid metadata operation"))?;
+        let (stamp, size, _) = header(h)?;
+        check(size <= MAX, "oversized catalog operation")?;
+        if let Some(f) = &file {
+            f.try_lock().map_err(io::Error::other)?;
+            let m = f.metadata()?;
+            let current = fs::symlink_metadata(COPY)?;
+            check(
+                (m.dev(), m.ino()) == (current.dev(), current.ino()),
+                "catalog replaced",
+            )?;
+        }
+        let (frames, bytes) = if op == "APPEND" {
+            let Some((prior, old, n, used)) = &self.last else {
+                return send(io.get_mut(), "CONFLICT");
+            };
+            let Some(f) = &file else {
+                return send(io.get_mut(), "CONFLICT");
+            };
+            let m = f.metadata()?;
+            let bytes = used + request.len() + FRAME_SUFFIX + size as usize;
+            if prior.pool != stamp.pool
+                || prior.seq.checked_add(1) != Some(stamp.seq)
+                || (old.dev(), old.ino(), old.len(), old.modified()?)
+                    != (m.dev(), m.ino(), m.len(), m.modified()?)
+                || *n >= MAX_FRAMES
+                || bytes > MAX_LOG
+                || size == 0
+            {
                 return send(io.get_mut(), "CONFLICT");
             }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+            (*n + 1, bytes)
+        } else {
+            check(op == "SNAPSHOT", "invalid catalog operation")?;
+            if let Some(f) = &file {
+                let prior = inspect(f)?.0;
+                if prior.pool != stamp.pool || prior.seq >= stamp.seq {
+                    return send(io.get_mut(), "CONFLICT");
+                }
+            }
+            (0, 0)
+        };
+        send(io.get_mut(), "READY")?;
+        let (_, body) = read_body(io, h)?;
+        let meta = if op == "APPEND" {
+            let mut out = File::options()
+                .append(true)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(COPY)?;
+            let old = file.as_ref().unwrap().metadata()?;
+            let m = out.metadata()?;
+            check(
+                (old.dev(), old.ino(), old.len()) == (m.dev(), m.ino(), m.len()),
+                "journal replaced",
+            )?;
+            let mut buf = io::BufWriter::new(&mut out);
+            writeln!(
+                buf,
+                "{request} {}",
+                blake3::hash(request.as_bytes()).to_hex()
+            )?;
+            buf.write_all(&body)?;
+            buf.flush()?;
+            drop(buf);
+            out.sync_data()?;
+            out.metadata()?
+        } else {
+            let mut tmp = tempfile::NamedTempFile::new_in(".")?;
+            writeln!(tmp, "{h}")?;
+            tmp.write_all(&body)?;
+            tmp.as_file().sync_all()?;
+            let out = if file.is_some() {
+                tmp.persist(COPY)
+            } else {
+                tmp.persist_noclobber(COPY)
+            }
+            .map_err(|e| e.error)?;
+            dir.sync_all()?;
+            out.metadata()?
+        };
+        self.last = Some((stamp, meta, frames, bytes));
+        send(io.get_mut(), "SAVED")
     }
-    send(io.get_mut(), "READY")?;
-    let (_, body) = read_body(io, h)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(".")?;
-    writeln!(tmp, "{h}")?;
-    tmp.write_all(&body)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(COPY).map_err(|e| e.error)?;
-    dir.sync_all()?;
-    send(io.get_mut(), "SAVED")
 }
 
 fn snapshot(root: &Path) -> io::Result<Vec<u8>> {
@@ -188,12 +404,27 @@ fn snapshot(root: &Path) -> io::Result<Vec<u8>> {
 }
 
 fn fetch(link: &mut Session) -> io::Result<Option<(Stamp, Vec<u8>)>> {
-    send(link.channel.get_mut(), "CATALOG")?;
+    send(link.channel.get_mut(), "HISTORY")?;
     let h = line(&mut link.channel)?;
     if h == "NONE" {
         return Ok(None);
     }
-    read_body(&mut link.channel, &h).map(Some)
+    let h = if let Some(h) = h.strip_prefix("PREFIX ") {
+        eprintln!(
+            "volume {}: incomplete journal tail, using last complete revision",
+            link.node.id
+        );
+        h
+    } else {
+        &h
+    };
+    let (stamp, data) = read_body(&mut link.channel, h)?;
+    let log = history(&data)?;
+    check(
+        log.stamp == stamp && log.valid == data.len(),
+        "invalid history",
+    )?;
+    Ok(Some((stamp, data)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -210,15 +441,96 @@ pub fn protect(pool: &str, degraded: bool) -> io::Result<()> {
     } else {
         Mode::Protect
     };
-    Mirror::connect(pool, mode)?.save(pool, mode)
+    Mirror::connect(pool, mode)?.save(mode, None)
 }
 
-// One set of metadata links for the lifetime of the writer lock. A failed
-// peer gets no further traffic until the next mount or CLI invocation.
+pub enum Change<'a> {
+    #[cfg(target_os = "linux")]
+    Path(&'a str),
+    #[cfg(target_os = "linux")]
+    Rename(&'a str, &'a str),
+    Batch(&'a [String]),
+    Recover(&'a str),
+    Move(&'a str),
+}
+
+fn delta(root: &Path, change: Change<'_>) -> io::Result<Vec<u8>> {
+    fn entry(root: &Path, name: &str, pending: bool, out: &mut Vec<u8>) -> io::Result<()> {
+        pool::logical(name)?;
+        let path = root
+            .join(if pending { "pending" } else { "files" })
+            .join(name);
+        if !path.try_exists()? {
+            let op = if pending { "U" } else { "X" };
+            writeln!(out, "{op}\t{name}")
+        } else if !pending && path.is_dir() {
+            writeln!(out, "D\t{name}")
+        } else {
+            let op = if pending { "P" } else { "F" };
+            let r = pool::read_record(&path, name)?;
+            writeln!(out, "{op}\t{name}\t{}", r.encode())
+        }
+    }
+    let mut out = Vec::new();
+    match change {
+        #[cfg(target_os = "linux")]
+        Change::Path(name) => entry(root, name, false, &mut out)?,
+        #[cfg(target_os = "linux")]
+        Change::Rename(from, to) => writeln!(out, "R\t{from}\t{to}")?,
+        Change::Batch(paths) => {
+            for path in paths {
+                let name = pool::basename(path)?;
+                entry(root, name, false, &mut out)?;
+                if root.join("pending").join(name).try_exists()? {
+                    entry(root, name, true, &mut out)?;
+                }
+                if out.len() >= MAX_LOG {
+                    break;
+                }
+            }
+        }
+        Change::Recover(name) => {
+            entry(root, name, false, &mut out)?;
+            entry(root, name, true, &mut out)?;
+        }
+        Change::Move(name) => {
+            entry(root, name, false, &mut out)?;
+            if let Some((path, a, b)) = migration::journal(root)? {
+                writeln!(out, "M\t{path}\t{}\t{}", a.encode(), b.encode())?;
+            } else {
+                writeln!(out, "C")?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+// A persistent marker covers the gap between publishing local receipts and
+// sending their delta. After an unclean exit the next sync must be a snapshot.
+const OPEN: &str = ".catalog-open";
+
 #[derive(Default)]
 pub struct Mirror {
-    links: Option<std::sync::Mutex<Vec<Session>>>,
+    writer: Option<std::sync::Mutex<Writer>>,
+}
+
+struct Writer {
+    links: Vec<Session>,
     count: usize,
+    root: std::path::PathBuf,
+    stamp: Stamp,
+    config: String,
+    frames: usize,
+    bytes: usize,
+    full: bool,
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if !self.full && !std::thread::panicking() {
+            let _ = fs::remove_file(self.root.join(OPEN));
+        }
+    }
 }
 
 impl Mirror {
@@ -226,12 +538,24 @@ impl Mirror {
         Self::connect(pool, Mode::Write)
     }
 
-    // Only an explicit protect command may initialize a new catalog ID.
     fn connect(pool: &str, mode: Mode) -> io::Result<Self> {
         let root = Path::new(pool);
         let path = root.join(STATE);
+        if mode == Mode::Write && !path.try_exists()? {
+            return Ok(Self::default());
+        }
+        let config = blake3::hash(&fs::read(root.join("nodes"))?)
+            .to_hex()
+            .to_string();
+        let mut full = mode != Mode::Write || root.join(OPEN).try_exists()?;
         let stamp = if path.try_exists()? {
-            Some(Stamp::parse(fs::read_to_string(&path)?.trim())?)
+            let state = fs::read_to_string(&path)?;
+            let (stamp, saved) = state
+                .trim()
+                .split_once(" log1 ")
+                .unwrap_or((state.trim(), ""));
+            full |= saved != config;
+            Some(Stamp::parse(stamp)?)
         } else if mode != Mode::Write {
             None
         } else {
@@ -243,14 +567,25 @@ impl Mirror {
             check(count >= 2, "protection needs two distinct volumes")?;
         }
         let mut links = Vec::new();
+        let mut frames = 0;
+        let mut bytes = 0;
         for (id, conn) in session::dial_metadata(&targets) {
             let result = conn.and_then(|mut link| {
-                send(link.channel.get_mut(), "CATINFO")?;
+                send(link.channel.get_mut(), "LOGINFO")?;
                 let info = line(&mut link.channel)?;
                 let prior = if info == "NONE" {
                     None
                 } else {
-                    Some(Stamp::parse(&info)?)
+                    let mut fields = info.rsplitn(3, ' ');
+                    let used = number(fields.next().unwrap_or(""))?;
+                    let n = number(fields.next().unwrap_or(""))?;
+                    check(
+                        used <= MAX_LOG as u64 && n <= MAX_FRAMES as u64,
+                        "invalid journal stats",
+                    )?;
+                    bytes = bytes.max(used as usize);
+                    frames = frames.max(n as usize);
+                    Some(Stamp::parse(fields.next().unwrap_or(""))?)
                 };
                 Ok((link, prior))
             });
@@ -269,13 +604,16 @@ impl Mirror {
                             "stale coordinator, restore newest metadata first",
                         )?;
                     }
+                    full |= prior != stamp;
                     links.push(link)
                 }
                 Err(e) => eprintln!("metadata degraded: volume {id}: {e}"),
             }
         }
         check(!links.is_empty(), "no available metadata volumes")?;
-        if stamp.is_none() {
+        let stamp = if let Some(stamp) = stamp {
+            stamp
+        } else {
             check(
                 links.len() == count || mode == Mode::ProtectDegraded,
                 "connect all volumes for initial protection or explicitly use --degraded",
@@ -285,44 +623,70 @@ impl Mirror {
                 seq: 0,
             };
             migration::replace(root, &path, &first.text(), None)?;
+            first
+        };
+        if !root.join(OPEN).try_exists()? {
+            File::create_new(root.join(OPEN))?.sync_all()?;
+            File::open(root)?.sync_all()?;
         }
         Ok(Self {
-            links: Some(std::sync::Mutex::new(links)),
-            count,
+            writer: Some(std::sync::Mutex::new(Writer {
+                links,
+                count,
+                root: root.to_owned(),
+                stamp,
+                config,
+                frames,
+                bytes,
+                full,
+            })),
         })
     }
 
-    pub fn checkpoint(&self, pool: &str) -> io::Result<()> {
-        self.save(pool, Mode::Write)
+    pub fn checkpoint(&self, change: Change<'_>) -> io::Result<()> {
+        self.save(Mode::Write, Some(change))
     }
 
-    fn save(&self, pool: &str, mode: Mode) -> io::Result<()> {
-        let Some(links) = &self.links else {
+    fn save(&self, mode: Mode, change: Option<Change<'_>>) -> io::Result<()> {
+        let Some(writer) = &self.writer else {
             return Ok(());
         };
-        let mut links = links
+        let mut w = writer
             .lock()
             .map_err(|_| io::Error::other("catalog checkpoint interrupted"))?;
-        let root = Path::new(pool);
-        let path = root.join(STATE);
-        let mut stamp = Stamp::parse(fs::read_to_string(&path)?.trim())?;
+        let mut full = w.full || w.frames >= MAX_FRAMES || w.bytes >= MAX_LOG;
+        w.full = true;
+        let mut data = Vec::new();
+        if !full && let Some(change) = change {
+            data = delta(&w.root, change)?;
+            full = data.is_empty() || w.bytes + data.len() + 512 > MAX_LOG;
+        }
+        if full {
+            data = snapshot(&w.root)?;
+        }
+        let mut stamp = w.stamp;
         stamp.seq = stamp
             .seq
             .checked_add(1)
             .ok_or_else(|| io::Error::other("catalog revision overflow"))?;
-        let data = snapshot(root)?;
-        migration::replace(root, &path, &stamp.text(), None)?;
+        migration::replace(
+            &w.root,
+            &w.root.join(STATE),
+            &format!("{} log1 {}", stamp.text(), w.config),
+            None,
+        )?;
+        w.stamp = stamp;
+        let op = if full { "SNAPSHOT" } else { "APPEND" };
         let h = format!(
-            "SNAPSHOT {} {} {}",
+            "{op} {} {} {}",
             stamp.text(),
             data.len(),
             digest(stamp, &data)
         );
-        links.retain_mut(|link| {
+        w.links.retain_mut(|link| {
             let result = (|| -> io::Result<()> {
                 send(link.channel.get_mut(), &h)?;
-                let reply = line(&mut link.channel)?;
-                check(reply == "READY", &format!("snapshot refused: {reply}"))?;
+                expect(&mut link.channel, "READY")?;
                 link.channel.get_mut().write_all(&data)?;
                 link.channel.get_mut().flush()?;
                 expect(&mut link.channel, "SAVED")
@@ -337,24 +701,67 @@ impl Mirror {
             println!(
                 "catalog revision {} on {}/{} volumes",
                 stamp.seq,
-                links.len(),
-                self.count
+                w.links.len(),
+                w.count
             );
         }
         check(
-            !links.is_empty() && (mode != Mode::Protect || links.len() == self.count),
+            !w.links.is_empty() && (mode != Mode::Protect || w.links.len() == w.count),
             "catalog not fully replicated; retain coordinator and retry protect",
-        )
+        )?;
+        if full {
+            w.frames = 0;
+            w.bytes = 0;
+        } else {
+            w.frames += 1;
+            w.bytes += h.len() + FRAME_SUFFIX + data.len();
+        }
+        w.full = false;
+        Ok(())
     }
 }
 
-fn decode(root: &Path, data: &[u8]) -> io::Result<HashMap<u64, String>> {
+fn decode(root: &Path, data: &[u8], delta: bool) -> io::Result<HashMap<u64, String>> {
     let text = std::str::from_utf8(data).map_err(io::Error::other)?;
     let mut routes = HashMap::new();
     for row in text.lines() {
         let parts: Vec<_> = row.split('\t').collect();
         let (path, body) = match parts.as_slice() {
-            ["N", route] => {
+            ["C"] if delta => {
+                if root.join("moving").try_exists()? {
+                    fs::remove_file(root.join("moving"))?;
+                }
+                continue;
+            }
+            [op @ ("U" | "X"), name] if delta => {
+                pool::logical(name)?;
+                if *op == "U" {
+                    name_ok(name)?;
+                }
+                let path = root
+                    .join(if *op == "U" { "pending" } else { "files" })
+                    .join(name);
+                if path.try_exists()? {
+                    if path.is_dir() {
+                        fs::remove_dir(&path)?;
+                    } else {
+                        fs::remove_file(&path)?;
+                    }
+                    File::open(path.parent().unwrap())?.sync_all()?;
+                }
+                continue;
+            }
+            ["R", from, to] if delta => {
+                pool::logical(from)?;
+                pool::logical(to)?;
+                let src = root.join("files").join(from);
+                let dst = root.join("files").join(to);
+                fs::rename(&src, &dst)?;
+                File::open(src.parent().unwrap())?.sync_all()?;
+                File::open(dst.parent().unwrap())?.sync_all()?;
+                continue;
+            }
+            ["N", route] if !delta => {
                 let fields: Vec<_> = route.split_whitespace().collect();
                 check(fields.len() == 5, "invalid route")?;
                 let id = number(fields[0])?;
@@ -405,7 +812,7 @@ fn decode(root: &Path, data: &[u8]) -> io::Result<HashMap<u64, String>> {
             }
             _ => return Err(io::Error::other("bad catalog entry")),
         };
-        check(!path.try_exists()?, "duplicate catalog entry")?;
+        check(delta || !path.try_exists()?, "duplicate catalog entry")?;
         migration::replace(root, &path, &body, None)?;
     }
     if let Some((name, a, b)) = migration::journal(root)? {
@@ -491,7 +898,11 @@ pub fn restore(dest: &str, sources: &[String]) -> io::Result<()> {
     }
     let (stamp, data) = best.ok_or_else(|| io::Error::other("no readable catalog copy"))?;
     let _lock = pool::lock(pool)?;
-    let routes = decode(root, &data)?;
+    let log = history(&data)?;
+    let routes = decode(root, log.base, false)?;
+    for change in log.changes {
+        decode(root, change, true)?;
+    }
     let members = routes.values().cloned().collect::<Vec<_>>().join("\n");
     migration::replace(root, &root.join(".catalog-members"), &members, None)?;
     if !local.is_empty() {
@@ -510,7 +921,13 @@ pub fn restore(dest: &str, sources: &[String]) -> io::Result<()> {
         "unrecognized volume in recovery config",
     )?;
     File::open(&config)?.sync_all()?;
-    migration::replace(root, &root.join(STATE), &stamp.text(), None)?;
+    let config_hash = blake3::hash(&fs::read(&config)?);
+    migration::replace(
+        root,
+        &root.join(STATE),
+        &format!("{} log1 {}", stamp.text(), config_hash.to_hex()),
+        None,
+    )?;
     rustix::fs::renameat_with(
         rustix::fs::CWD,
         root,
